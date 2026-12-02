@@ -1,156 +1,169 @@
 #!/usr/bin/env python
 # -*- coding: utf8 -*-
-"""This program is made possible by the awesome python knowledge of my darling Ivana <3 for ever"""
+"""Scan a directory of music files and write their metadata as JSON."""
 
-import os, fnmatch, json, sys, codecs, time, argparse, logging
+import argparse
+import fnmatch
+import json
+import logging
+import os
+import sys
+import time
+
 from mutagen.flac import FLAC
 from mutagen.mp4 import MP4
 from mutagen.mp3 import MP3
 from mutagen.oggvorbis import OggVorbis
-from mutagen._util import MutagenError
-from scanner._utils import Time
+
 import scanner.FlacTrack as FlacTrack
 import scanner.Mp3Track as Mp3Track
 import scanner.Mp4Track as Mp4Track
 import scanner.OggTrack as OggTrack
+from scanner._utils import Time
 
-parser = argparse.ArgumentParser(
-    description=
-    'Scans a given directory for music files and places the output file in an optional directory'
+
+PARSERS = (
+    ("*.mp3", MP3, Mp3Track),
+    ("*.flac", FLAC, FlacTrack),
+    ("*.m4a", MP4, Mp4Track),
+    ("*.ogg", OggVorbis, OggTrack),
 )
-parser.add_argument('scanpath', metavar='scanpath', help='directory to scan')
-parser.add_argument('--destpath',
-                    metavar='destination path',
-                    help='directory to place the output json in')
-parser.add_argument('--stdout',
-                    metavar='stdout',
-                    help='print status to stdout or not')
-args = parser.parse_args()
-
-rootpath = args.scanpath
-destpath = args.destpath or args.scanpath
-showInfo = args.stdout == 'True'
-""" logging """
-logging.basicConfig(filename='scanner.log', level=logging.DEBUG)
-
-p = codecs.open(destpath + '/progress.txt', 'w', "utf-8")
-
-jsonFile = list()
-nrScanned = 0
-start = time.time()
 
 
-def find_files(directory, pattern):
-    for root, folder, files in os.walk(directory):
+def find_files(directory, pattern, onerror=None):
+    for root, _folders, files in os.walk(directory, onerror=onerror):
         for basename in files:
-            if fnmatch.fnmatch(basename, pattern):
+            if fnmatch.fnmatch(basename.casefold(), pattern.casefold()):
                 yield os.path.join(root, basename)
 
 
-def updateInfo():
-    global nrScanned
-    global showInfo
-
-    nrScanned = nrScanned + 1
-    perc = int((float(float(nrScanned) / float(countfiles))) * 100)
-    p.seek(0)
-    p.write(str(perc))
-    p.truncate()
-    if (countfiles > 100 and nrScanned % int(countfiles / 100) == 0
-            and showInfo):
-        inc = time.time()
-        diff = inc - start
-        if (perc > 0):
-            tot = (diff / perc) * 100
-            eta = tot - diff
-            sys.stdout.write("" + str(perc) + "% done, ETA: " +
-                             Time.ums(eta, False) + "\r")
-            sys.stdout.flush()
+def parse_file(filename, parser, track_module, rootpath):
+    song = parser(filename)
+    if song is None:
+        return None
+    track = track_module.Track(song, filename, rootpath)
+    return json.dumps(track.__dict__, sort_keys=True, indent=2)
 
 
-def parseMP3(filename):
-    global jsonFile
-    try:
-        song = MP3(filename)
-        if song is not None:
-            track = Mp3Track.Track(song, filename, rootpath)
-            updateInfo()
-            jsonFile.append(
-                json.dumps(track.__dict__, sort_keys=True, indent=2))
-    except MutagenError:
-        print("Error occured")
+def report_error(path, error, logger):
+    error_type = type(error).__name__
+    print(
+        "Error scanning '{}': {}: {}".format(path, error_type, error),
+        file=sys.stderr,
+    )
+    logger.error(
+        "Error scanning '%s': %s: %s",
+        path,
+        error_type,
+        error,
+        exc_info=(
+            (type(error), error, error.__traceback__)
+            if error.__traceback__
+            else None
+        ),
+    )
 
 
-def parseFlac(filename):
-    global jsonFile
-    try:
-        song = FLAC(filename)
-        if song is not None:
-            track = FlacTrack.Track(song, filename, rootpath)
-            updateInfo()
-            jsonFile.append(
-                json.dumps(track.__dict__, sort_keys=True, indent=2))
-    except MutagenError:
-        print("Error occured")
+def update_info(progress_file, scanned, countfiles, start, show_info):
+    percent = int(scanned / countfiles * 100) if countfiles else 100
+    progress_file.seek(0)
+    progress_file.write(str(percent))
+    progress_file.truncate()
+    if countfiles > 100 and scanned % max(1, countfiles // 100) == 0 and show_info:
+        elapsed = time.time() - start
+        eta = (elapsed / percent) * 100 - elapsed if percent else 0
+        sys.stdout.write(
+            "{}% done, ETA: {}\r".format(percent, Time.ums(eta, False))
+        )
+        sys.stdout.flush()
 
 
-def parseM4A(filename):
-    global jsonFile
-    try:
-        song = MP4(filename)
-        if song is not None:
-            track = Mp4Track.Track(song, filename, rootpath)
-            updateInfo()
-            jsonFile.append(
-                json.dumps(track.__dict__, sort_keys=True, indent=2))
-    except MutagenError:
-        print("Error occured")
+def scan(rootpath, destpath, show_info=False, logger=None):
+    logger = logger or logging.getLogger(__name__)
+    os.makedirs(destpath, exist_ok=True)
+
+    start = time.time()
+    files_by_type = [
+        (filename, parser, track_module)
+        for pattern, parser, track_module in PARSERS
+        for filename in find_files(
+            rootpath,
+            pattern,
+            onerror=lambda error: report_error(
+                error.filename or rootpath, error, logger
+            ),
+        )
+    ]
+    countfiles = len(files_by_type)
+    print(
+        "Found {0} media files in {1}".format(
+            countfiles, Time.ums(time.time() - start, False)
+        )
+    )
+    print(
+        "Starting scan for {0} media files in '{1}'".format(
+            countfiles, rootpath
+        )
+    )
+
+    json_records = []
+    with open(
+        os.path.join(destpath, "progress.txt"), "w", encoding="utf-8"
+    ) as progress_file:
+        update_info(progress_file, 0, countfiles, start, show_info)
+        for scanned, (filename, parser, track_module) in enumerate(
+            files_by_type, start=1
+        ):
+            try:
+                record = parse_file(filename, parser, track_module, rootpath)
+                if record is not None:
+                    json_records.append(record)
+            except Exception as error:
+                report_error(filename, error, logger)
+            finally:
+                update_info(
+                    progress_file, scanned, countfiles, start, show_info
+                )
+
+        with open(
+            os.path.join(destpath, "node-music.json"),
+            "w",
+            encoding="utf-8",
+        ) as json_file:
+            json_file.write("[" + ",\n".join(json_records) + "]")
+
+    end = time.time()
+    print("Done scanning, time taken: {0}".format(Time.ums(end - start, False)))
 
 
-def parseOgg(filename):
-    global jsonFile
-    try:
-        song = OggVorbis(filename)
-        if song is not None:
-            track = OggTrack.Track(song, filename, rootpath)
-            updateInfo()
-            jsonFile.append(
-                json.dumps(track.__dict__, sort_keys=True, indent=2))
-    except MutagenError:
-        print("Error occured")
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=(
+            "Scans a directory for music files and writes the output JSON "
+            "to an optional destination directory"
+        )
+    )
+    parser.add_argument("scanpath", metavar="scanpath", help="directory to scan")
+    parser.add_argument(
+        "--destpath",
+        metavar="destination path",
+        help="directory to place the output JSON in",
+    )
+    parser.add_argument(
+        "--stdout",
+        metavar="stdout",
+        help="print scan progress to stdout or not",
+    )
+    args = parser.parse_args(argv)
 
-allfiles = find_files(rootpath, '*.mp3')
-allfilesflac = find_files(rootpath, '*.flac')
-allfilesm4a = find_files(rootpath, '*.m4a')
-allfilesogg = find_files(rootpath, '*.ogg')
+    rootpath = os.path.abspath(args.scanpath)
+    if not os.path.isdir(rootpath):
+        parser.error("scanpath is not a directory: {}".format(args.scanpath))
+    destpath = os.path.abspath(args.destpath or args.scanpath)
+    logging.basicConfig(filename="scanner.log", level=logging.DEBUG)
+    scan(rootpath, destpath, show_info=args.stdout == "True")
+    return 0
 
-countfiles = sum(1 for e in allfiles)
-countfiles += sum(1 for e in allfilesflac)
-countfiles += sum(1 for e in allfilesm4a)
-countfiles += sum(1 for e in allfilesogg)
 
-inc = time.time()
-diff = inc - start
-print("Found {0} media files in {1}".format(countfiles, Time.ums(diff, False)))
-print("Starting scan for {0} media files in '{1}'".format(countfiles, rootpath))
-for filename in find_files(rootpath, '*.mp3'):
-    parseMP3(filename)
-
-for filename in find_files(rootpath, '*.flac'):
-    parseFlac(filename)
-
-for filename in find_files(rootpath, '*.m4a'):
-    parseM4A(filename)
-
-for filename in find_files(rootpath, '*.ogg'):
-    parseOgg(filename)
-
-f = codecs.open(destpath + '/node-music.json', 'w', "utf-8")
-f.write("[" + ",\n".join(jsonFile) + "]")
-f.close()
-p.seek(0)
-p.write("100")
-p.truncate()
-p.close()
-end = time.time()
-print("Done scanning, time taken: {0}".format(Time.ums(end - start, False)))
+if __name__ == "__main__":
+    sys.exit(main())

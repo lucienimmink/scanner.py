@@ -1,10 +1,17 @@
 # scanner.py
 
-A generic mp3 scanner written in python3.
+A music library scanner written in Python 3. It reads MP3, FLAC, M4A, and Ogg
+Vorbis files.
 The output is a JSON file which can be used to display the collection. One of the possible programs that can use this JSON is [JSMusicDB](https://github.com/lucienimmink/JSMusicDB)
 The aim of this program is to be as fast as possible; so no incremental updates are available.
 
-The script will continue to run after the initial scan; it will watch the folder and add the new data in an increment file; Every time the script is rerun the increment file is nullified.
+The script performs a single scan and exits. It writes `node-music.json` and
+`progress.txt` to the destination directory (the scanned directory by default).
+When an audio file cannot be read, the scanner reports its path, the exception
+type, and the error message, then continues with the remaining files. Details
+are also written to `scanner.log` in the current working directory.
+
+Run the focused scanner tests with `python -m unittest discover`.
 
 ## Output format
 
