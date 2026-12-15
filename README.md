@@ -3,9 +3,20 @@
 A music library scanner written in Python 3. It reads MP3, FLAC, M4A, and Ogg
 Vorbis files.
 The output is a JSON file which can be used to display the collection. One of the possible programs that can use this JSON is [JSMusicDB](https://github.com/lucienimmink/JSMusicDB)
-The aim of this program is to be as fast as possible; so no incremental updates are available.
+The aim of this program is to be as fast as possible.
 
-The script performs a single scan and exits. It writes `node-music.json` and
+To scan only some folders, for example after files were added to one album,
+name them with `--only`, relative to the scanned directory; give it once per
+folder. The entries of the last scan outside those folders are kept, and a
+folder that no longer exists loses its entries. Without an earlier
+`node-music.json` it scans everything.
+
+```sh
+python scanner.py /music --destpath /data --only "Opeth/Deliverance"
+```
+
+The script performs a single scan and exits. It writes `node-music.json` (at
+once, so a reader never sees half of it) and
 `progress.txt` to the destination directory (the scanned directory by default).
 When an audio file cannot be read, the scanner reports its path, the exception
 type, and the error message, then continues with the remaining files. Details

@@ -47,11 +47,13 @@ def parse_file(filename, parser, track_module, rootpath):
     return json.dumps(track.__dict__, sort_keys=True, indent=2)
 
 
-def read_cue_sheets(rootpath, audio_files, report):
+def read_cue_sheets(directories, audio_files, report):
     """The cue sheets of the scan, by the audio file each one splits:
     path -> (sheet, FILE name, disc)."""
     claims = {}
-    cue_files = sorted(find_files(rootpath, "*.cue"))
+    cue_files = sorted(
+        path for directory in directories for path in find_files(directory, "*.cue")
+    )
     by_folder = {}
     for path in cue_files:
         by_folder.setdefault(os.path.dirname(path), []).append(path)
@@ -164,16 +166,67 @@ def update_info(progress_file, scanned, countfiles, start, show_info):
         sys.stdout.flush()
 
 
-def scan(rootpath, destpath, show_info=False, logger=None):
+def _relative(path):
+    """A record's path as a folder test sees it: `/`, no leading slash."""
+    return path.replace("\\", "/").lstrip("/")
+
+
+def scanned_folders(rootpath, only):
+    """The folders to scan, within rootpath: all of it, or the `only` ones
+    that exist. A folder outside rootpath is an error."""
+    if not only:
+        return [rootpath], []
+    folders, prefixes = [], []
+    for folder in only:
+        absolute = os.path.abspath(os.path.join(rootpath, folder))
+        if os.path.commonpath([absolute, rootpath]) != rootpath:
+            raise ValueError("not inside the scanned directory: {}".format(folder))
+        relative = _relative(absolute[len(rootpath):])
+        prefixes.append(relative + "/" if relative else "")
+        if os.path.isdir(absolute):
+            folders.append(absolute)
+    return folders, prefixes
+
+
+def kept_records(destpath, prefixes):
+    """The entries of the last scan outside the folders scanned again."""
+    if "" in prefixes:
+        return []
+    with open(os.path.join(destpath, "node-music.json"), encoding="utf-8") as json_file:
+        records = json.load(json_file)
+    return [
+        json.dumps(record, sort_keys=True, indent=2)
+        for record in records
+        if not any(_relative(record.get("path") or "").startswith(prefix) for prefix in prefixes)
+    ]
+
+
+def write_records(destpath, json_records):
+    """Writes the collection at once: a reader never sees half a file."""
+    target = os.path.join(destpath, "node-music.json")
+    partial = target + ".partial"
+    with open(partial, "w", encoding="utf-8") as json_file:
+        json_file.write("[" + ",\n".join(json_records) + "]")
+    os.replace(partial, target)
+
+
+def scan(rootpath, destpath, show_info=False, logger=None, only=None):
+    """Scans rootpath; with `only`, just those folders in it, keeping the
+    rest of the last scan's node-music.json."""
     logger = logger or logging.getLogger(__name__)
     os.makedirs(destpath, exist_ok=True)
+    rootpath = os.path.abspath(rootpath)
+    if only and not os.path.isfile(os.path.join(destpath, "node-music.json")):
+        only = None
+    folders, prefixes = scanned_folders(rootpath, only)
 
     start = time.time()
     files_by_type = [
         (filename, parser, track_module)
         for pattern, parser, track_module in PARSERS
+        for folder in folders
         for filename in find_files(
-            rootpath,
+            folder,
             pattern,
             onerror=lambda error: report_error(
                 error.filename or rootpath, error, logger
@@ -181,7 +234,7 @@ def scan(rootpath, destpath, show_info=False, logger=None):
         )
     ]
     claims = read_cue_sheets(
-        rootpath,
+        folders,
         [filename for filename, _parser, _module in files_by_type],
         lambda path, error: report_error(path, error, logger),
     )
@@ -193,11 +246,11 @@ def scan(rootpath, destpath, show_info=False, logger=None):
     )
     print(
         "Starting scan for {0} media files in '{1}'".format(
-            countfiles, rootpath
+            countfiles, rootpath if not only else "', '".join(only)
         )
     )
 
-    json_records = []
+    json_records = kept_records(destpath, prefixes) if only else []
     with open(
         os.path.join(destpath, "progress.txt"), "w", encoding="utf-8"
     ) as progress_file:
@@ -216,12 +269,7 @@ def scan(rootpath, destpath, show_info=False, logger=None):
                     progress_file, scanned, countfiles, start, show_info
                 )
 
-        with open(
-            os.path.join(destpath, "node-music.json"),
-            "w",
-            encoding="utf-8",
-        ) as json_file:
-            json_file.write("[" + ",\n".join(json_records) + "]")
+        write_records(destpath, json_records)
 
     end = time.time()
     print("Done scanning, time taken: {0}".format(Time.ums(end - start, False)))
@@ -245,6 +293,15 @@ def main(argv=None):
         metavar="stdout",
         help="print scan progress to stdout or not",
     )
+    parser.add_argument(
+        "--only",
+        metavar="folder",
+        action="append",
+        help=(
+            "scan only this folder of scanpath, and keep the rest of the "
+            "last scan; can be given more than once"
+        ),
+    )
     args = parser.parse_args(argv)
 
     rootpath = os.path.abspath(args.scanpath)
@@ -252,7 +309,7 @@ def main(argv=None):
         parser.error("scanpath is not a directory: {}".format(args.scanpath))
     destpath = os.path.abspath(args.destpath or args.scanpath)
     logging.basicConfig(filename="scanner.log", level=logging.DEBUG)
-    scan(rootpath, destpath, show_info=args.stdout == "True")
+    scan(rootpath, destpath, show_info=args.stdout == "True", only=args.only)
     return 0
 
 
