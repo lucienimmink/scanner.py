@@ -2,7 +2,7 @@
 # -*- coding: utf8 -*-
 import os
 import base64
-from scanner._utils import force_unicode
+from scanner._utils import album_artist, force_unicode
 
 class Track:
     def __init__(self, mfile, path, rootpath):
@@ -11,15 +11,8 @@ class Track:
         try:
             self.artist = mfile['artist'][0]
         except KeyError:
-            try :
-                self.artist = mfile['albumartist'][0]
-            except KeyError:
-                self.artist = None
-        self.albumartist = None
-        try:
-            self.albumartist = mfile['albumartist'][0]
-        except KeyError:
-            self.albumartist = None
+            self.artist = album_artist(mfile)
+        self.albumartist = album_artist(mfile)
 
         if self.artist is not None:
             idartist = self.artist
@@ -85,6 +78,11 @@ class Track:
                 self.id = base64.b64encode(bytes(idartist + self.album + self.title  + '_flac', 'utf-8')).decode()
         self.modified = os.path.getmtime(os.path.split(path)[0]) * 1000
         self.type = 'flac'
+        try:
+            # read by the scan, which turns it into a track per cue track
+            self.cuesheet = mfile['cuesheet'][0]
+        except KeyError:
+            pass
 
     def time(self):
         return self.duration

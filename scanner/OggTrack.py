@@ -2,7 +2,7 @@
 # -*- coding: utf8 -*-
 import os
 import base64
-from scanner._utils import force_unicode
+from scanner._utils import album_artist, force_unicode
 
 class Track:
     def __init__(self, mfile, path, rootpath):
@@ -15,11 +15,7 @@ class Track:
                 self.artist = mfile['albumartist'][0]
             except KeyError:
                 self.artist = None
-        self.albumartist = None
-        try:
-            self.albumartist = mfile['albumartist'][0]
-        except KeyError:
-            self.albumartist = None
+        self.albumartist = album_artist(mfile)
 
         if self.artist is not None:
             idartist = self.artist

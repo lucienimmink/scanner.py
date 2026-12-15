@@ -25,6 +25,17 @@ class Time:
         return hours + str(minutes) + ":" + str(seconds)
 
 
+def album_artist(mfile):
+    """The album artist of Vorbis comments: foobar2000 writes ALBUM ARTIST,
+    other taggers ALBUMARTIST. Both count, as foobar2000 reads them."""
+    for key in ("albumartist", "album artist"):
+        try:
+            return mfile[key][0]
+        except KeyError:
+            continue
+    return None
+
+
 class force_unicode:
     def force_unicode(bstr, encoding, fallback_encodings=None):
         # We got unicode, we give unicode
