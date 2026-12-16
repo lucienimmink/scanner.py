@@ -3,6 +3,7 @@
 import os
 import base64
 from scanner._utils import force_unicode
+from scanner import _artists
 
 class Track:
     def __init__(self, mfile, path, rootpath):
@@ -29,6 +30,9 @@ class Track:
             idartist = self.artist
         if self.albumartist is not None:
             idartist = self.albumartist
+        self.__dict__.update(
+            _artists.from_id3(mfile, self.artist, self.albumartist)
+        )
         try:
             self.album = str(mfile.tags.getall("TALB")[0])
         except KeyError:

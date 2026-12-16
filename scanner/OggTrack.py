@@ -21,6 +21,9 @@ class Track:
             idartist = self.artist
         if self.albumartist is not None:
             idartist = self.albumartist
+        self.__dict__.update(
+            _artists.from_vorbis(mfile, self.artist, self.albumartist)
+        )
         self.album = mfile['album'][0]
         self.year = None
         try:

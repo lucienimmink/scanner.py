@@ -49,7 +49,13 @@ The output JSON is 1 array with objects holding the track info
   "samplerate": 44100,
   "bitrate": 320,
   "bits_per_sample": 16,
-  "channels": 2
+  "channels": 2,
+  "artists": ["Adrenaline Mob"],
+  "albumartists": [],
+  "artistmbids": [],
+  "albumartistmbids": [],
+  "artistmbid": null,
+  "albummbid": null
 }
 ```
 
