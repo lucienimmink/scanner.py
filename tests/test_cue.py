@@ -89,6 +89,12 @@ class CueTests(unittest.TestCase):
         self.assertIsNone(cue.resolve_file("x.wav", "/m/A", files + ["/m/A/Two.flac"]))
 
 
+class TrackNumberTests(unittest.TestCase):
+    def test_reads_the_number_before_a_total(self):
+        from scanner._utils import track_number
+        self.assertEqual([track_number(v) for v in ["3", "3/12", "3\\12", " 4 ", None, "", "A1"]], [3, 3, 3, 4, None, None, None])
+
+
 class ScanTests(unittest.TestCase):
     def test_a_cue_sheet_splits_its_file_into_tracks(self):
         with tempfile.TemporaryDirectory() as root:
@@ -118,6 +124,24 @@ class ScanTests(unittest.TestCase):
             tracks = scan(root)
             self.assertEqual([(t["title"], t["start"], t["end"]) for t in tracks], [("One", 0, 60), ("Two", 60, 120)])
             self.assertNotIn("cuesheet", tracks[0])
+
+    def test_a_file_without_track_number_title_or_album_is_split(self):
+        with tempfile.TemporaryDirectory() as root:
+            album = Path(root) / "music" / "Opeth - Blackwater Park"
+            album.mkdir(parents=True)
+            write_flac(album / "Opeth - Blackwater Park.flac", 1500, {})
+            (album / "Opeth - Blackwater Park.cue").write_bytes(EAC.encode("cp1252"))
+            tracks = scan(root)
+            self.assertEqual([(t["number"], t["title"]) for t in tracks], [(1, "The Leper Affinity"), (2, "Bleak"), (3, "Café")])
+            self.assertEqual(tracks[0]["album"], "Blackwater Park")
+
+    def test_a_flac_file_without_track_number_is_still_scanned(self):
+        with tempfile.TemporaryDirectory() as root:
+            music = Path(root) / "music"
+            music.mkdir()
+            write_flac(music / "1.flac", 10, {"album": "A", "title": "T", "albumartist": "B"})
+            tracks = scan(root)
+            self.assertEqual([(t["title"], t["number"]) for t in tracks], [("T", None)])
 
     def test_both_album_artist_spellings_count(self):
         with tempfile.TemporaryDirectory() as root:

@@ -2,7 +2,7 @@
 # -*- coding: utf8 -*-
 import os
 import base64
-from scanner._utils import force_unicode
+from scanner._utils import first, force_unicode
 from scanner import _artists
 
 
@@ -30,14 +30,15 @@ class Track:
         self.__dict__.update(
             _artists.from_mp4(mfile, self.artist, self.albumartist)
         )
-        self.album = mfile['\xa9alb'][0]
+        self.album = first(mfile, '\xa9alb')
         self.year = None
         try:
             self.year = mfile['\xa9day'][0]
         except KeyError:
             self.year = 0
-        self.number = mfile['trkn'][0][0]
-        self.title = mfile['\xa9nam'][0]
+        trkn = first(mfile, 'trkn')
+        self.number = trkn[0] if trkn else None
+        self.title = first(mfile, '\xa9nam')
 
         self.duration = mfile.info.length * 1000
         #self.path = path.replace("\\", "\\\\")

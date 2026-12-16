@@ -36,6 +36,27 @@ def album_artist(mfile):
     return None
 
 
+def track_number(value):
+    """The track number of a tag such as "3", "3/12" or "3\\12"; None when
+    the tag is missing or holds no number. A file split by a cue sheet
+    often has none: the cue sheet numbers its tracks."""
+    if value is None:
+        return None
+    text = str(value).replace("\\", "/").split("/")[0].strip()
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def first(mfile, key):
+    """The first value of a tag, or None when the file does not have it."""
+    try:
+        return mfile[key][0]
+    except (KeyError, IndexError):
+        return None
+
+
 class force_unicode:
     def force_unicode(bstr, encoding, fallback_encodings=None):
         # We got unicode, we give unicode

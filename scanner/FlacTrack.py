@@ -2,7 +2,7 @@
 # -*- coding: utf8 -*-
 import os
 import base64
-from scanner._utils import album_artist, force_unicode
+from scanner._utils import album_artist, first, force_unicode, track_number
 from scanner import _artists
 
 class Track:
@@ -22,17 +22,14 @@ class Track:
         self.__dict__.update(
             _artists.from_vorbis(mfile, self.artist, self.albumartist)
         )
-        self.album = mfile['album'][0]
+        self.album = first(mfile, 'album')
         self.year = None
         try:
             self.year = mfile['date'][0]
         except KeyError:
             self.year = 0
-        try:
-            self.number = int(mfile['tracknumber'][0])
-        except ValueError:
-            self.number = int(mfile['tracknumber'][0].split('/')[0]) # in case of 1/12 numbering
-        self.title = mfile['title'][0]
+        self.number = track_number(first(mfile, 'tracknumber')) # also in case of 1/12 numbering
+        self.title = first(mfile, 'title')
 
         self.duration = mfile.info.length * 1000
         #self.path = path.replace("\\", "\\\\")
