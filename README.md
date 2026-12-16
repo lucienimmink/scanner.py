@@ -62,6 +62,24 @@ The output JSON is 1 array with objects holding the track info
 The album artist of FLAC and Ogg files is read from `ALBUMARTIST` or
 `ALBUM ARTIST`: foobar2000 writes the second, and reads both.
 
+## Artists and MusicBrainz IDs
+
+`artist` and `albumartist` hold the display name from the tags, such as
+"Anneke van Giersbergen & Danny Cavanagh". When a tagger such as MusicBrainz
+Picard has written each credited artist on its own, the scanner also reads:
+
+| Field | From the tag | Holds |
+| --- | --- | --- |
+| `artists` | ARTISTS | every track artist, in order |
+| `albumartists` | ALBUMARTISTS | every album artist, in order |
+| `artistmbids` | MusicBrainz Artist Id | the MusicBrainz ID of each track artist |
+| `albumartistmbids` | MusicBrainz Album Artist Id | the MusicBrainz ID of each album artist |
+| `artistmbid` | | the ID of the album artist (or the track artist without one), only when there is one ID: a collaboration has no single artist to look up |
+| `albummbid` | MusicBrainz Album Id | the MusicBrainz release ID |
+
+Without those tags, `artists` and `albumartists` hold the plain tag (an empty
+list when it is missing) and the IDs are empty.
+
 ## Cue sheets
 
 A `.cue` file, or a cue sheet embedded in a FLAC file (`CUESHEET`), splits

@@ -3,6 +3,7 @@
 import os
 import base64
 from scanner._utils import album_artist, force_unicode
+from scanner import _artists
 
 class Track:
     def __init__(self, mfile, path, rootpath):
