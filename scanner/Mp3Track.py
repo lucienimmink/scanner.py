@@ -5,6 +5,16 @@ import base64
 from scanner._utils import force_unicode
 from scanner import _artists
 
+def txxx(mfile, desc):
+    """The text of a TXXX frame. Its description is matched without regard to
+    case: foobar2000 and node-mp3stream write REPLAYGAIN_TRACK_GAIN, others
+    replaygain_track_gain. IndexError when there is none."""
+    for frame in mfile.tags.getall("TXXX") if mfile.tags else []:
+        if frame.desc.casefold() == desc.casefold():
+            return str(frame)
+    raise IndexError(desc)
+
+
 class Track:
     def __init__(self, mfile, path, rootpath):
         idartist = ''
@@ -81,7 +91,7 @@ class Track:
         
         self.trackgain = None
         try:
-            self.trackgain = self.dbToNum(str(mfile.tags.getall("TXXX:replaygain_track_gain")[0]))
+            self.trackgain = self.dbToNum(txxx(mfile, "replaygain_track_gain"))
         except KeyError:
             self.trackgain = None
         except IndexError:
@@ -91,7 +101,7 @@ class Track:
 
         self.albumgain = None
         try:
-            self.albumgain = self.dbToNum(str(mfile.tags.getall("TXXX:replaygain_album_gain")[0]))
+            self.albumgain = self.dbToNum(txxx(mfile, "replaygain_album_gain"))
         except KeyError:
             self.albumgain = None
         except IndexError:
