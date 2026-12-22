@@ -51,7 +51,7 @@ class ArtistTagTests(unittest.TestCase):
                 record = scanner_cli.parse_file(
                     str(target), parser, module, str(self.root)
                 )
-                return json.loads(record)
+                return record
         raise AssertionError("no parser for " + target.name)
 
     def assert_duo(self, track):

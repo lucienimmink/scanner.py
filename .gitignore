@@ -42,3 +42,8 @@ node-music.json
 .vscode
 
 test-files
+node-music.v2.json
+.scanner-state.json
+.scanner.lock
+*.partial
+output/

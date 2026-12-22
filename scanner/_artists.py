@@ -11,6 +11,7 @@ MusicBrainz ID of each, in the same order. Those are read here, per format.
 MB_ARTIST_ID = "MusicBrainz Artist Id"
 MB_ALBUMARTIST_ID = "MusicBrainz Album Artist Id"
 MB_ALBUM_ID = "MusicBrainz Album Id"
+MB_RELEASE_TRACK_ID = "MusicBrainz Release Track Id"
 
 
 def _clean(values, split_ids=False):
@@ -46,6 +47,19 @@ def _fields(artist, albumartist, artists, albumartists, artist_ids,
     }
 
 
+def _extras(release_track_ids, compilation):
+    """The MusicBrainz release track ID, which is unique per track of a
+    release (the "MusicBrainz Track Id" tag is the recording, shared by every
+    release it is on), and the compilation flag: TCMP, cpil or COMPILATION."""
+    if not isinstance(compilation, (list, tuple)):
+        compilation = [compilation]  # MP4 gives cpil as a bool
+    flag = compilation[0] if compilation else None
+    return {
+        "trackmbid": release_track_ids[0] if release_track_ids else None,
+        "compilation": flag is True or str(flag).strip() == "1",
+    }
+
+
 def from_vorbis(mfile, artist, albumartist):
     """FLAC and Ogg Vorbis: keys are case-insensitive, values are lists."""
 
@@ -69,6 +83,9 @@ def from_vorbis(mfile, artist, albumartist):
         _clean(values("musicbrainz_artistid"), True),
         _clean(values("musicbrainz_albumartistid"), True),
         _clean(values("musicbrainz_albumid"), True),
+    ) | _extras(
+        _clean(values("musicbrainz_releasetrackid"), True),
+        values("compilation"),
     )
 
 
@@ -103,7 +120,7 @@ def from_id3(mfile, artist, albumartist):
         _clean(txxx(MB_ARTIST_ID), True),
         _clean(txxx(MB_ALBUMARTIST_ID), True),
         _clean(txxx(MB_ALBUM_ID), True),
-    )
+    ) | _extras(_clean(txxx(MB_RELEASE_TRACK_ID), True), values("TCMP"))
 
 
 def from_mp4(mfile, artist, albumartist):
@@ -132,4 +149,4 @@ def from_mp4(mfile, artist, albumartist):
         _clean(freeform(MB_ARTIST_ID), True),
         _clean(freeform(MB_ALBUMARTIST_ID), True),
         _clean(freeform(MB_ALBUM_ID), True),
-    )
+    ) | _extras(_clean(freeform(MB_RELEASE_TRACK_ID), True), values("cpil"))

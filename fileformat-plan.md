@@ -1,6 +1,7 @@
 # Plan: v2 library format and incremental scans
 
-Status: proposal, no code yet. Updated 2026-12-22 with the decisions below.
+Status: the scanner parts (steps 1 to 3 of Order of work) are implemented; the
+other programs are not yet. Updated 2026-12-22 with the decisions below.
 
 ## Summary
 
@@ -79,7 +80,7 @@ artists  <──many-to-many──  albums  ──one-to-many──>  tracks
   "version": 2,
   "generated": 1766400000000,
   "artists": {
-    "a7f3": { "name": "Anneke van Giersbergen", "sort": "Giersbergen, Anneke van", "mbid": "…" },
+    "a7f3": { "name": "Anneke van Giersbergen", "mbid": "…" },
     "c19e": { "name": "Danny Cavanagh", "mbid": "…" }
   },
   "albums": {
@@ -107,7 +108,11 @@ artists  <──many-to-many──  albums  ──one-to-many──>  tracks
 ```
 
 - A track's `credit` and `artists` are left out when they are the same as the
-  album's.
+  album's. Every other field without a value is left out too, except an
+  album's `folder`, which is `""` for files at the top of the library.
+- `duration` is in whole milliseconds.
+- Artists have no sort name: the scanner doesn't read sort tags, so the
+  client keeps deriving it from the name.
 - `folder` is the folder all of the album's files share; `file` is the path
   from there. An album split into `CD1/` and `CD2/` gets the parent folder and
   files such as `CD1/01 - Intro.flac`.
@@ -452,12 +457,12 @@ The first scan with 3.0.0 is a full scan, since there is no state file yet.
 
 ### Order of work
 
-1. Scanner: v2 output, an ID for every track, compilation flag. Full scans
-   only, so the format can be checked first. Report how many artists and
-   albums have an ID in their tags.
-2. Scanner: state file, lock file and incremental scans. Measure the stat
-   pass over SMB.
-3. Scanner: the lookup pass, `--lookup-only` and `--no-lookup`.
+1. Done: scanner v2 output, an ID for every track, compilation flag. The
+   scan reports how many artists and albums have an ID from tags, from
+   lookups, or none.
+2. Done: state file, lock file and incremental scans. Still to do: measure
+   the stat pass over SMB on the real library.
+3. Done: the lookup pass, `--lookup-only` and `--no-lookup`.
 4. art-downloader on v2, downloading only.
 5. MusicDBCore 4.0.0 on the v2 format.
 6. node-mp3stream 7.0.0 and JSMusicDB, released together.

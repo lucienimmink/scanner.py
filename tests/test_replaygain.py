@@ -38,9 +38,7 @@ class Mp3ReplayGainTests(unittest.TestCase):
         tags.save(target)
         pattern, parser, module = scanner_cli.PARSERS[0]
         self.assertEqual(pattern, "*.mp3")
-        return json.loads(
-            scanner_cli.parse_file(str(target), parser, module, str(self.root))
-        )
+        return scanner_cli.parse_file(str(target), parser, module, str(self.root))
 
     def test_reads_gains_written_in_capitals(self):
         # as foobar2000 and node-mp3stream write them

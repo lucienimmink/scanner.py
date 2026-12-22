@@ -1,5 +1,36 @@
 #!/usr/bin/env python
 # -*- coding: utf8 -*-
+import hashlib
+
+
+def short_hash(text):
+    """16 hex characters of the SHA-1 of text: 64 bits, so two of 100,000
+    tracks share one with a chance of about 1 in 3.7 billion."""
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def duration_text(seconds):
+    """A duration for people: "42 s", "12 min 30 s", "1 h 5 min"."""
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return "{} s".format(seconds)
+    if seconds < 3600:
+        return "{} min {} s".format(seconds // 60, seconds % 60)
+    return "{} h {} min".format(seconds // 3600, seconds % 3600 // 60)
+
+
+def time_left(elapsed, done, total):
+    """The time the rest takes at the pace so far, as text."""
+    if done <= 0 or elapsed <= 0:
+        return "unknown"
+    return duration_text(elapsed / done * (total - done))
+
+
+def track_id(key):
+    """The ID of a track: a short hash of the text format 2.x encoded in
+    base64, so an old ID converts with short_hash(base64decode(old))."""
+    return short_hash(key)
+
 
 
 class Time:

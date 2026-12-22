@@ -1,8 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf8 -*-
 import os
-import base64
-from scanner._utils import first, force_unicode
+from scanner._utils import first, force_unicode, track_id
 from scanner import _artists
 
 
@@ -82,15 +81,14 @@ class Track:
         
         if idartist and self.album and self.title and (self.number is
                                                        not None):
-            self.id = base64.b64encode(bytes(idartist + self.album + str(self.disc) + str(self.number) + self.title  + '_mp4', 'utf-8')).decode()
+            self.id = track_id(idartist + self.album + str(self.disc) + str(self.number) + self.title  + '_mp4')
         else:
             if idartist and self.album and self.title:
-                self.id = base64.b64encode(bytes(idartist + self.album + self.title  + '_mp4', 'utf-8')).decode()
-        self.modified = os.path.getmtime(os.path.split(path)[0]) * 1000
+                self.id = track_id(idartist + self.album + self.title  + '_mp4')
         self.type = 'mp4'
 
     def time(self):
         return self.duration
 
     def dbToNum(self, string):
-        return float(string[: -3])
+        return float(string[: -3])

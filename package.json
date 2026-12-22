@@ -3,7 +3,8 @@
     "version": "2.5.2",
     "description": "python based media(mp3/flac/mp4) scanner",
     "scripts": {
-        "test": "python3 scanner.py ./test-files"
+        "test": "python3 scanner.py ./test-files",
+        "scan": "python3 scanner.py"
     },
     "repository": {
         "type": "git",

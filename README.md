@@ -1,103 +1,220 @@
 # scanner.py
 
 A music library scanner written in Python 3. It reads MP3, FLAC, M4A, and Ogg
-Vorbis files.
-The output is a JSON file which can be used to display the collection. One of the possible programs that can use this JSON is [JSMusicDB](https://github.com/lucienimmink/JSMusicDB)
-The aim of this program is to be as fast as possible.
+Vorbis files and writes the collection as one JSON file, which
+[JSMusicDB](https://github.com/lucienimmink/JSMusicDB) shows through
+node-mp3stream. The aim of this program is to be as fast as possible.
 
-To scan only some folders, for example after files were added to one album,
-name them with `--only`, relative to the scanned directory; give it once per
-folder. The entries of the last scan outside those folders are kept, and a
-folder that no longer exists loses its entries. Without an earlier
-`node-music.json` it scans everything.
+```sh
+python scanner.py /music --destpath /data
+```
+
+or, with npm (options go after `--`):
+
+```sh
+npm run scan -- /music --destpath /data
+```
+
+A run scans once and exits. It writes these files to the destination
+directory (the scanned directory by default):
+
+| File | Holds |
+| --- | --- |
+| `node-music.v2.json` | The collection, in format 2 (below) |
+| `.scanner-state.json` | What the last scan found, so the next one parses only what changed |
+| `progress.txt` | Progress of a running scan: a percentage, `lookup:<percent>` while MusicBrainz IDs are looked up, `100` when done |
+| `.scanner.lock` | Present while a scan runs |
+
+The collection and the state are written at once, so a reader never sees
+half a file. When an audio file cannot be read, the scanner reports its
+path, the exception type and the error message, then continues with the
+remaining files. Details are also written to `scanner.log` in the current
+working directory. After the scan it prints how many artists and albums have
+a MusicBrainz ID, from tags or from lookups.
+
+Version 3 writes only format 2. It no longer writes `node-music.json`; a
+node-mp3stream that reads that file needs its next major version.
+
+## Options
+
+| Option | Does |
+| --- | --- |
+| (none) | Scan what changed, write the collection, then look up missing MusicBrainz IDs and write it again |
+| `--only <folder>` | Scan only this folder, relative to the scanned directory, and keep the rest of the last scan; give it once per folder. A folder that no longer exists loses its tracks. Without an earlier scan it scans everything. |
+| `--full` | Parse every file again. When each album was first seen and the MusicBrainz IDs found by lookup are kept. |
+| `--fast` | Check folder times instead of each file. Faster over a network share, but misses tags edited in place: editing tags changes a file's time, not its folder's. |
+| `--no-lookup` | Make no network requests |
+| `--lookup-only` | Do not scan: only look up missing MusicBrainz IDs for the last scan |
+| `--stdout True` | Print progress |
+| `--debug` | Log every step to stdout, with times: why each folder is parsed, each file and how long it took, each MusicBrainz request and answer, and how long writing took. These lines never go to `scanner.log`, which keeps only errors and warnings. |
 
 ```sh
 python scanner.py /music --destpath /data --only "Opeth/Deliverance"
 ```
 
-The script performs a single scan and exits. It writes `node-music.json` (at
-once, so a reader never sees half of it) and
-`progress.txt` to the destination directory (the scanned directory by default).
-When an audio file cannot be read, the scanner reports its path, the exception
-type, and the error message, then continues with the remaining files. Details
-are also written to `scanner.log` in the current working directory.
+Run the tests with `python -m unittest discover`.
 
-Run the focused scanner tests with `python -m unittest discover`.
+## Incremental scans
+
+A scan stats every audio and cue file and compares its size and time with
+the last scan. A folder with a file added, removed or changed is parsed
+again as a whole (a cue sheet only finds files in its own folder); every
+other folder keeps its tracks from the state file. A file's time is compared
+in whole seconds, so a scan on a NAS and one from another machine over SMB
+can share one destination: SMB reports times less precisely. While parsing, the
+state is saved at least once a minute, and when the scan is stopped (Ctrl+C,
+an error), so the next scan parses only the folders that were not done yet.
+The collection itself is written when parsing is complete. Two scans of
+one destination never run at once: the second stops with an error. A lock
+left behind by a scan that died is removed when its process is gone, or
+after 24 hours.
+
+## MusicBrainz IDs
+
+The IDs of artists and albums come from the tags (as MusicBrainz Picard
+writes them). For an artist or album without one, the scanner searches
+MusicBrainz by name after the scan: the artist name, or the album title with
+its album artist. Only an exact match counts, as a guess can name the wrong
+artist. It sends one request a second, as MusicBrainz asks. Each answer is
+kept in the state file: a found ID is not searched again, and a name that was
+not found is searched again after 30 days. Without network the lookup stops
+and the scan still writes the collection.
 
 ## Output format
 
-The output JSON is 1 array with objects holding the track info
-
-## Track node
+Format 2 has the albums, each with its tracks, and the artists, which albums
+and tracks point to by key: an album can have several artists, and an artist
+can be on albums of others. Fields without a value are left out.
 
 ```javascript
 {
-  "album": "Adrenaline Mob",
-  "albumartist": null,
-  "albumgain": -9.9,
-  "artist": "Adrenaline Mob",
-  "disc": null,
-  "duration": 278000,
-  "id": "QWRyZW5hbGluZSBNb2JBZHJlbmFsaW5lIE1vYjFQc3ljaG9zYW5l",
-  "modified": 1477837993913.5518,
-  "number": 1,
-  "path": "Adrenaline Mob/Adrenaline Mob - Adrenaline Mob EP/Adrenaline Mob - Adrenaline Mob EP - 01 - Psychosane.mp3",
-  "title": "Psychosane",
-  "trackgain": -12.3,
-  "year": "2011",
-  "type": "mp3",
-  "samplerate": 44100,
-  "bitrate": 320,
-  "bits_per_sample": 16,
-  "channels": 2,
-  "artists": ["Adrenaline Mob"],
-  "albumartists": [],
-  "artistmbids": [],
-  "albumartistmbids": [],
-  "artistmbid": null,
-  "albummbid": null
+  "version": 2,
+  "generated": 1766400000000, // when the scan ran, in ms
+  "artists": {
+    "a7f3c1d2e4b5a6c7": { "name": "Anneke van Giersbergen", "mbid": "…" },
+    "c19e0b2a3d4f5e6a": { "name": "Danny Cavanagh" }
+  },
+  "albums": {
+    "b2d07e1f3a5c9d8b": {
+      "title": "In Parallel",
+      "year": "2009",
+      "credit": "Anneke van Giersbergen & Danny Cavanagh",
+      "artists": ["a7f3c1d2e4b5a6c7", "c19e0b2a3d4f5e6a"],
+      "compilation": false,
+      "mbid": "…",
+      "albumgain": -8.1,
+      "folder": "Anneke/In Parallel",
+      "modified": 1477837993000,
+      "tracks": [
+        {
+          "id": "5e9b3c9caec5e269",
+          "disc": 1,
+          "number": 1,
+          "title": "Feel Alive",
+          "file": "01 - Feel Alive.flac",
+          "duration": 278000,
+          "trackgain": -9.2,
+          "type": "flac",
+          "samplerate": 44100,
+          "bits_per_sample": 16,
+          "channels": 2,
+          "bitrate": 900
+        }
+      ]
+    }
+  }
 }
 ```
+
+### Artist
+
+| Field | Holds |
+| --- | --- |
+| `name` | The name as tagged |
+| `mbid` | MusicBrainz artist ID, from the tags or a lookup |
+
+The key is a hash of the name, so it does not change when an ID is found.
+Two artists of one name with different IDs in the tags get different keys.
+
+### Album
+
+| Field | Holds |
+| --- | --- |
+| `title` | Album title; left out for tracks without an album tag, which make one album per folder |
+| `year` | As tagged |
+| `credit` | The album artist as displayed, such as "A & B"; "Various Artists" for a compilation |
+| `artists` | Keys of the album artists |
+| `compilation` | Whether the album is a compilation |
+| `mbid` | MusicBrainz release ID, from the tags or a lookup |
+| `albumgain` | ReplayGain album gain in dB |
+| `folder` | The folder all its files share, relative to the scanned directory, with `/` |
+| `modified` | When the scanner first saw its newest folder, in ms. The first scan with version 3 uses the folder's time. |
+| `tracks` | Its tracks, by disc and number |
+
+An album is grouped by album artist and title. Without an album artist tag,
+the tracks of one folder and title are one album: with one track artist,
+that artist is the album artist; with several, or with the compilation flag
+(TCMP, `cpil` or COMPILATION), the album is by Various Artists. A disc folder
+such as `CD1` or `Disc 2` counts as the folder it is in.
+
+### Track
+
+| Field | Holds |
+| --- | --- |
+| `id` | Unique ID (below) |
+| `disc`, `number`, `title` | As tagged |
+| `credit` | The track artist as displayed; left out when it is the album's credit |
+| `artists` | Keys of the track artists; left out when they are the album's |
+| `file` | Path from the album's `folder` |
+| `start`, `end` | The part of the file the track is, in seconds: a cue sheet track |
+| `duration` | Length in whole ms |
+| `trackgain` | ReplayGain track gain in dB |
+| `type`, `samplerate`, `bits_per_sample`, `channels`, `bitrate` | Audio properties |
+| `mbid` | MusicBrainz release track ID: unique per track of a release, unlike the "MusicBrainz Track Id" tag, which is the recording |
+
+The ID is 16 hex characters of the SHA-1 of the album artist (else the
+artist), album, disc, number, title and type, the text that format 1 encoded
+in base64. A format 1 ID therefore converts to its format 2 ID as
+`sha1(base64decode(id))[0:16]`. A track without artist or album gets an ID
+from its path instead.
+
+### Artists of a credit
+
+`credit` holds the display name from the tags, such as "Anneke van
+Giersbergen & Danny Cavanagh". When a tagger such as MusicBrainz Picard has
+written each credited artist on its own, `artists` points to each of them:
+
+| Tag | Gives |
+| --- | --- |
+| ARTISTS | the track artists, in order |
+| ALBUMARTISTS | the album artists, in order |
+| MusicBrainz Artist Id | the ID of each track artist |
+| MusicBrainz Album Artist Id | the ID of each album artist |
+| MusicBrainz Album Id | the album's `mbid` |
+| MusicBrainz Release Track Id | the track's `mbid` |
+
+Without those tags, the credit is one artist: "A & B" is never split, as
+that would break names such as Simon & Garfunkel.
 
 The album artist of FLAC and Ogg files is read from `ALBUMARTIST` or
 `ALBUM ARTIST`: foobar2000 writes the second, and reads both.
 
-## Artists and MusicBrainz IDs
-
-`artist` and `albumartist` hold the display name from the tags, such as
-"Anneke van Giersbergen & Danny Cavanagh". When a tagger such as MusicBrainz
-Picard has written each credited artist on its own, the scanner also reads:
-
-| Field | From the tag | Holds |
-| --- | --- | --- |
-| `artists` | ARTISTS | every track artist, in order |
-| `albumartists` | ALBUMARTISTS | every album artist, in order |
-| `artistmbids` | MusicBrainz Artist Id | the MusicBrainz ID of each track artist |
-| `albumartistmbids` | MusicBrainz Album Artist Id | the MusicBrainz ID of each album artist |
-| `artistmbid` | | the ID of the album artist (or the track artist without one), only when there is one ID: a collaboration has no single artist to look up |
-| `albummbid` | MusicBrainz Album Id | the MusicBrainz release ID |
-
-Without those tags, `artists` and `albumartists` hold the plain tag (an empty
-list when it is missing) and the IDs are empty.
-
 ## Cue sheets
 
 A `.cue` file, or a cue sheet embedded in a FLAC file (`CUESHEET`), splits
-an audio file into tracks. Each track is its own node, with the path of the
-audio file and `start` and `end`, in seconds: the part of the file it plays.
+an audio file into tracks. Each track is its own entry, with the audio file
+as `file` and `start` and `end`, in seconds: the part of the file it plays.
 The audio file itself is not a track. A player that does not know `start`
 and `end` plays the whole file.
 
 ```javascript
 {
-  "album": "Blackwater Park",
-  "albumartist": "Opeth",
   "number": 2,
   "title": "Bleak",
-  "path": "Opeth - Blackwater Park/Opeth - Blackwater Park.flac",
+  "file": "Opeth - Blackwater Park.flac",
   "start": 623,
   "end": 1179.4933333333333,
-  "duration": 556493.3333333333,
+  "duration": 556493,
   ...
 }
 ```

@@ -56,12 +56,38 @@ EAC = "\r\n".join(
 )
 
 
-def scan(root):
+def flatten(document):
+    """The tracks of a format 2 collection, each with its album's fields, as
+    format 1 gave them."""
+    tracks = []
+    for album in document["albums"].values():
+        for track in album["tracks"]:
+            folder = album.get("folder") or ""
+            tracks.append(
+                dict(
+                    track,
+                    album=album.get("title"),
+                    albumartist=album.get("credit"),
+                    albumgain=album.get("albumgain"),
+                    path=(folder + "/" if folder else "") + track["file"],
+                )
+            )
+    return tracks
+
+
+def read_collection(destination):
+    with (Path(destination) / scanner_cli.OUTPUT_FILE).open(encoding="utf-8") as output:
+        return json.load(output)
+
+
+def scan(root, **options):
     destination = Path(root) / "out"
     with contextlib.redirect_stdout(io.StringIO()):
-        scanner_cli.scan(str(Path(root) / "music"), str(destination))
-    with (destination / "node-music.json").open(encoding="utf-8") as output:
-        return sorted(json.load(output), key=lambda track: (track["disc"], track["number"]))
+        scanner_cli.scan(str(Path(root) / "music"), str(destination), lookups=False, **options)
+    return sorted(
+        flatten(read_collection(destination)),
+        key=lambda track: (track.get("disc") or 1, track.get("number") or 0, track.get("title") or ""),
+    )
 
 
 class CueTests(unittest.TestCase):
@@ -112,7 +138,7 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(tracks[0]["albumartist"], "Opeth")
             self.assertEqual(tracks[0]["trackgain"], -7.5)
             self.assertEqual(tracks[0]["albumgain"], -8.21)
-            self.assertEqual(tracks[1]["duration"], 556.4933333333333 * 1000)
+            self.assertEqual(tracks[1]["duration"], round(556.4933333333333 * 1000))
             self.assertEqual(len({t["id"] for t in tracks}), 3)
             self.assertTrue(all(t["path"].endswith("Opeth - Blackwater Park.flac") for t in tracks))
 
@@ -141,7 +167,7 @@ class ScanTests(unittest.TestCase):
             music.mkdir()
             write_flac(music / "1.flac", 10, {"album": "A", "title": "T", "albumartist": "B"})
             tracks = scan(root)
-            self.assertEqual([(t["title"], t["number"]) for t in tracks], [("T", None)])
+            self.assertEqual([(t["title"], t.get("number")) for t in tracks], [("T", None)])
 
     def test_both_album_artist_spellings_count(self):
         with tempfile.TemporaryDirectory() as root:

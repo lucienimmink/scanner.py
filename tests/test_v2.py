@@ -1,0 +1,669 @@
+import base64
+import contextlib
+import io
+import json
+import logging
+import os
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from mutagen.flac import FLAC
+from mutagen.id3 import ID3, TALB, TCMP, TIT2, TPE1, TXXX
+
+import scanner.library as library
+import scanner.lookup as lookup
+import scanner.state as state_store
+from scanner._utils import short_hash, track_id
+from tests.test_cue import read_collection, scanner_cli, write_flac
+from tests.test_replaygain import FRAME
+
+
+def quiet(function, *args, **kwargs):
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return function(*args, **kwargs)
+
+
+class Library(unittest.TestCase):
+    """How format 2 groups tracks into albums and artists."""
+
+    def build(self, tracks):
+        folders = {}
+        for track in tracks:
+            folder = os.path.dirname(track["path"]).lstrip("/")
+            folders.setdefault(folder, {"tracks": [], "added": 1})["tracks"].append(track)
+        document, _duplicates = library.build(folders)
+        return document
+
+    def track(self, path, **fields):
+        return dict({"path": "/" + path, "id": short_hash(path), "type": "flac", "duration": 1000}, **fields)
+
+    def test_a_collab_links_each_artist_and_keeps_the_credit(self):
+        document = self.build([
+            self.track("Duo/01.flac", title="X", album="In Parallel", artist="A & B", albumartist="A & B",
+                       artists=["A", "B"], albumartists=["A", "B"], albumartistmbids=["id-a", "id-b"]),
+        ])
+        (album,) = document["albums"].values()
+        self.assertEqual(album["credit"], "A & B")
+        self.assertEqual([document["artists"][key]["name"] for key in album["artists"]], ["A", "B"])
+        self.assertEqual([document["artists"][key]["mbid"] for key in album["artists"]], ["id-a", "id-b"])
+        # the same credit as the album: not repeated on the track
+        self.assertNotIn("credit", album["tracks"][0])
+        self.assertNotIn("artists", album["tracks"][0])
+
+    def test_a_credit_without_artist_tags_is_one_artist(self):
+        document = self.build([self.track("S/01.flac", title="X", album="Y", artist="Simon & Garfunkel")])
+        self.assertEqual([a["name"] for a in document["artists"].values()], ["Simon & Garfunkel"])
+
+    def test_a_various_artists_album_without_album_artist_stays_one_album(self):
+        document = self.build([
+            self.track("Comp/CD1/01.flac", title="One", album="Comp", artist="Ayreon", disc=1, number=1),
+            self.track("Comp/CD2/01.flac", title="Two", album="Comp", artist="Opeth", disc=2, number=1),
+        ])
+        (album,) = document["albums"].values()
+        self.assertEqual(album["credit"], "Various Artists")
+        self.assertTrue(album["compilation"])
+        self.assertEqual(album["folder"], "Comp")
+        self.assertEqual([t["file"] for t in album["tracks"]], ["CD1/01.flac", "CD2/01.flac"])
+        self.assertEqual([t["credit"] for t in album["tracks"]], ["Ayreon", "Opeth"])
+        various = document["artists"][album["artists"][0]]
+        self.assertEqual(various["mbid"], library.VARIOUS_ARTISTS_MBID)
+
+    def test_the_compilation_flag_makes_a_various_artists_album(self):
+        document = self.build([self.track("C/01.flac", title="X", album="Hits", artist="Opeth", compilation=True)])
+        (album,) = document["albums"].values()
+        self.assertEqual(album["credit"], "Various Artists")
+
+    def test_one_artist_without_album_artist_is_the_album_artist(self):
+        document = self.build([
+            self.track("O/01.flac", title="A", album="Damnation", artist="Opeth", number=2),
+            self.track("O/02.flac", title="B", album="Damnation", artist="Opeth", number=1),
+        ])
+        (album,) = document["albums"].values()
+        self.assertEqual(album["credit"], "Opeth")
+        self.assertFalse(album["compilation"])
+        self.assertEqual([t["title"] for t in album["tracks"]], ["B", "A"])
+
+    def test_one_album_artist_in_two_folders_is_one_album(self):
+        document = self.build([
+            self.track("a/01.flac", title="A", album="X", albumartist="Opeth"),
+            self.track("b/01.flac", title="B", album="X", albumartist="Opeth"),
+        ])
+        self.assertEqual(len(document["albums"]), 1)
+
+    def test_tracks_without_album_make_an_album_per_folder(self):
+        document = self.build([
+            self.track("a/01.flac", title="A", artist="Opeth"),
+            self.track("b/01.flac", title="B", artist="Opeth"),
+        ])
+        self.assertEqual(len(document["albums"]), 2)
+        self.assertTrue(all("title" not in album for album in document["albums"].values()))
+
+    def test_keys_come_from_names_not_from_ids(self):
+        without = self.build([self.track("a/01.flac", title="A", album="X", artist="Opeth")])
+        found = self.build([self.track("a/01.flac", title="A", album="X", artist="Opeth", artistmbids=["id"])])
+        self.assertEqual(list(without["artists"]), list(found["artists"]))
+        self.assertEqual(list(without["albums"]), list(found["albums"]))
+
+    def test_two_artists_of_one_name_are_told_apart_by_their_ids(self):
+        document = self.build([
+            self.track("a/01.flac", title="A", album="X", artist="Nirvana", artistmbids=["us"]),
+            self.track("b/01.flac", title="B", album="Y", artist="Nirvana", artistmbids=["uk"]),
+        ])
+        self.assertEqual(sorted(a["mbid"] for a in document["artists"].values()), ["uk", "us"])
+
+    def test_empty_fields_are_left_out_and_durations_are_whole(self):
+        document = self.build([self.track("a/01.flac", title="A", album="X", artist="O", duration=556493.33)])
+        (album,) = document["albums"].values()
+        self.assertNotIn("year", album)
+        self.assertNotIn("trackgain", album["tracks"][0])
+        self.assertEqual(album["tracks"][0]["duration"], 556493)
+
+
+class TrackIds(unittest.TestCase):
+    def test_an_old_id_converts_to_the_new_one(self):
+        key = "OpethDamnation11Windowpane_flac"
+        old = base64.b64encode(key.encode("utf-8")).decode()
+        self.assertEqual(short_hash(base64.b64decode(old).decode("utf-8")), track_id(key))
+        self.assertEqual(len(track_id(key)), 16)
+
+    def test_a_track_without_tags_gets_an_id_from_its_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "music").mkdir()
+            write_flac(Path(root) / "music" / "a.flac", 10, {})
+            write_flac(Path(root) / "music" / "b.flac", 10, {})
+            quiet(scanner_cli.scan, str(Path(root) / "music"), str(Path(root) / "out"), lookups=False)
+            document = read_collection(Path(root) / "out")
+            ids = [t["id"] for album in document["albums"].values() for t in album["tracks"]]
+            self.assertEqual(len(set(ids)), 2)
+            self.assertEqual(ids[0], short_hash("path|a.flac"))
+
+    def test_the_scan_reports_tracks_that_share_an_id(self):
+        folders = {"a": {"added": 1, "tracks": [
+            {"path": "/a/1.flac", "id": "same", "title": "A", "album": "X", "artist": "O"},
+            {"path": "/a/2.flac", "id": "same", "title": "A", "album": "X", "artist": "O"},
+        ]}}
+        _document, duplicates = library.build(folders)
+        self.assertEqual(duplicates, 1)
+
+
+class Tags(unittest.TestCase):
+    def test_flac_gives_the_compilation_flag_and_release_track_id(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "a.flac"
+            write_flac(path, 10, {"title": "A", "album": "X", "artist": "O", "compilation": "1",
+                                  "musicbrainz_releasetrackid": "rt-1"})
+            pattern, parser, module = scanner_cli.PARSERS[1]
+            record = scanner_cli.parse_file(str(path), parser, module, root)
+            self.assertTrue(record["compilation"])
+            self.assertEqual(record["trackmbid"], "rt-1")
+
+    def test_mp3_gives_the_compilation_flag_and_release_track_id(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "a.mp3"
+            path.write_bytes(FRAME * 40)
+            tags = ID3()
+            tags.add(TPE1(encoding=3, text=["O"]))
+            tags.add(TALB(encoding=3, text=["X"]))
+            tags.add(TIT2(encoding=3, text=["A"]))
+            tags.add(TCMP(encoding=3, text=["1"]))
+            tags.add(TXXX(encoding=3, desc="MusicBrainz Release Track Id", text=["rt-2"]))
+            tags.save(path)
+            pattern, parser, module = scanner_cli.PARSERS[0]
+            record = scanner_cli.parse_file(str(path), parser, module, root)
+            self.assertTrue(record["compilation"])
+            self.assertEqual(record["trackmbid"], "rt-2")
+
+    def test_without_the_flag_a_track_is_no_compilation(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "a.flac"
+            write_flac(path, 10, {"title": "A"})
+            pattern, parser, module = scanner_cli.PARSERS[1]
+            record = scanner_cli.parse_file(str(path), parser, module, root)
+            self.assertFalse(record["compilation"])
+            self.assertIsNone(record["trackmbid"])
+
+
+class ScanFixture(unittest.TestCase):
+    """A library to scan, counting the files each scan parses."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.music = self.root / "music"
+        self.out = self.root / "out"
+        self.parsed = []
+        real = scanner_cli.parse_file
+
+        def counting(filename, *args):
+            self.parsed.append(Path(filename).relative_to(self.music).as_posix())
+            return real(filename, *args)
+
+        patcher = patch.object(scanner_cli, "parse_file", side_effect=counting)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def album(self, folder, *titles):
+        path = self.music / folder
+        path.mkdir(parents=True, exist_ok=True)
+        for number, title in enumerate(titles, start=1):
+            write_flac(path / "{:02} {}.flac".format(number, title), 10,
+                       {"title": title, "artist": "Opeth", "album": folder, "tracknumber": str(number)})
+        return path
+
+    def scan(self, **options):
+        self.parsed = []
+        quiet(scanner_cli.scan, str(self.music), str(self.out), lookups=False, **options)
+        document = read_collection(self.out)
+        return sorted(t["title"] for album in document["albums"].values() for t in album["tracks"])
+
+    def age(self, path, seconds):
+        stamp = time.time() - seconds
+        os.utime(path, (stamp, stamp))
+
+class Incremental(ScanFixture):
+    def test_an_unchanged_library_parses_nothing(self):
+        self.album("Damnation", "Windowpane")
+        self.album("Deliverance", "Wreath")
+        self.assertEqual(self.scan(), ["Windowpane", "Wreath"])
+        self.assertEqual(len(self.parsed), 2)
+        self.assertEqual(self.scan(), ["Windowpane", "Wreath"])
+        self.assertEqual(self.parsed, [])
+
+    def test_a_retagged_file_rescans_its_folder_only(self):
+        damnation = self.album("Damnation", "Windowpane", "Death Whispered a Lullaby")
+        self.album("Deliverance", "Wreath")
+        for path in self.music.rglob("*.flac"):
+            self.age(path, 100)
+        self.scan()
+        song = FLAC(damnation / "01 Windowpane.flac")
+        song["title"] = "Windowpane (Remix)"
+        song.save()
+        self.assertIn("Windowpane (Remix)", self.scan())
+        self.assertEqual(sorted(self.parsed), ["Damnation/01 Windowpane.flac", "Damnation/02 Death Whispered a Lullaby.flac"])
+
+    def test_new_and_removed_folders(self):
+        gone = self.album("Damnation", "Windowpane")
+        self.album("Deliverance", "Wreath")
+        self.scan()
+        (gone / "01 Windowpane.flac").unlink()
+        gone.rmdir()
+        self.album("Ghost Reveries", "Ghost of Perdition")
+        self.assertEqual(self.scan(), ["Ghost of Perdition", "Wreath"])
+        self.assertEqual(self.parsed, ["Ghost Reveries/01 Ghost of Perdition.flac"])
+
+    def test_full_parses_everything(self):
+        self.album("Damnation", "Windowpane")
+        self.scan()
+        self.scan(full=True)
+        self.assertEqual(self.parsed, ["Damnation/01 Windowpane.flac"])
+
+    def test_fast_trusts_the_folder_time(self):
+        damnation = self.album("Damnation", "Windowpane")
+        self.age(damnation / "01 Windowpane.flac", 100)
+        self.scan()
+        song = FLAC(damnation / "01 Windowpane.flac")
+        song["title"] = "Retagged"
+        song.save()
+        folder_time = int(os.stat(damnation).st_mtime)
+        os.utime(damnation, (folder_time, folder_time))
+        self.assertEqual(self.scan(fast=True), ["Windowpane"])
+        self.assertEqual(self.parsed, [])
+        self.assertEqual(self.scan(), ["Retagged"])
+
+    def test_only_rescans_the_named_folders(self):
+        self.album("Damnation", "Windowpane")
+        self.album("Deliverance", "Wreath")
+        self.scan()
+        self.scan(only=["Damnation"])
+        self.assertEqual(self.parsed, ["Damnation/01 Windowpane.flac"])
+
+    def test_times_are_compared_in_whole_seconds(self):
+        damnation = self.album("Damnation", "Windowpane")
+        path = damnation / "01 Windowpane.flac"
+        os.utime(path, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+        self.scan()
+        # as the same file looks over SMB: the same second, less precise
+        os.utime(path, ns=(1_700_000_000_100_000_000, 1_700_000_000_100_000_000))
+        self.scan()
+        self.assertEqual(self.parsed, [])
+
+    def test_the_state_uses_relative_paths(self):
+        self.album("Damnation", "Windowpane")
+        self.scan()
+        saved = state_store.load(str(self.out))
+        self.assertEqual(list(saved["folders"]), ["Damnation"])
+        self.assertEqual(saved["folders"]["Damnation"]["tracks"][0]["path"].lstrip("/\\"), "Damnation/01 Windowpane.flac".replace("/", os.sep))
+
+    def test_an_album_keeps_the_time_it_was_first_seen(self):
+        damnation = self.album("Damnation", "Windowpane")
+        self.age(damnation, 3600)
+        self.scan()
+        first = next(iter(read_collection(self.out)["albums"].values()))["modified"]
+        self.assertEqual(first, int(os.stat(damnation).st_mtime) * 1000)
+        (damnation / "cover.jpg").write_bytes(b"")
+        write_flac(damnation / "02 Weakness.flac", 10, {"title": "Weakness", "artist": "Opeth", "album": "Damnation"})
+        self.scan()
+        again = next(iter(read_collection(self.out)["albums"].values()))["modified"]
+        self.assertEqual(again, first)
+
+    def test_a_folder_added_later_is_new(self):
+        self.album("Damnation", "Windowpane")
+        self.scan()
+        later = self.album("Deliverance", "Wreath")
+        self.age(later, 10 ** 6)
+        before = time.time() * 1000
+        self.scan()
+        albums = read_collection(self.out)["albums"].values()
+        added = next(a["modified"] for a in albums if a.get("title") == "Deliverance")
+        self.assertGreaterEqual(added, before - 1000)
+
+
+class Resume(ScanFixture):
+    """A stopped scan keeps the folders it parsed."""
+
+    def stop_at(self, stop_name):
+        real = scanner_cli.parse_file
+
+        def parse(filename, *args):
+            if Path(filename).parent.name == stop_name:
+                raise KeyboardInterrupt
+            return real(filename, *args)
+
+        return patch.object(scanner_cli, "parse_file", side_effect=parse)
+
+    def test_a_stopped_scan_resumes_where_it_was(self):
+        self.album("A", "One")
+        self.album("B", "Two")
+        self.album("C", "Three")
+        with self.stop_at("B"), self.assertRaises(KeyboardInterrupt):
+            quiet(scanner_cli.scan, str(self.music), str(self.out), lookups=False)
+        saved = state_store.load(str(self.out))
+        self.assertEqual(list(saved["folders"]), ["A"])
+        self.assertFalse((self.out / state_store.LOCK_FILE).exists())
+        self.assertEqual(self.scan(), ["One", "Three", "Two"])
+        self.assertEqual(sorted(self.parsed), ["B/01 Two.flac", "C/01 Three.flac"])
+
+    def test_a_resumed_first_scan_dates_folders_by_their_time(self):
+        self.album("A", "One")
+        later = self.album("B", "Two")
+        self.age(later, 10 ** 6)
+        with self.stop_at("B"), self.assertRaises(KeyboardInterrupt):
+            quiet(scanner_cli.scan, str(self.music), str(self.out), lookups=False)
+        self.scan()
+        albums = read_collection(self.out)["albums"].values()
+        added = next(a["modified"] for a in albums if a.get("title") == "B")
+        self.assertEqual(added, int(os.stat(later).st_mtime) * 1000)
+        self.assertNotIn("initial", state_store.load(str(self.out)))
+
+    def test_the_state_is_saved_while_parsing(self):
+        self.album("A", "One")
+        self.album("B", "Two")
+        saves = []
+        real = state_store.save
+        with patch.object(scanner_cli, "SAVE_INTERVAL", 0), \
+                patch.object(state_store, "save", side_effect=lambda *a: (saves.append(1), real(*a))):
+            self.scan()
+        # after each folder, and once when the scan is done
+        self.assertEqual(len(saves), 3)
+
+    def test_full_keeps_lookups_and_first_seen_times(self):
+        self.album("A", "One")
+        self.scan()
+        saved = state_store.load(str(self.out))
+        saved["folders"]["A"]["added"] = 12345
+        saved["lookups"]["artists"]["somekey"] = {"mbid": "kept", "checked": 1}
+        state_store.save(str(self.out), saved)
+        self.scan(full=True)
+        self.assertEqual(self.parsed, ["A/01 One.flac"])
+        again = state_store.load(str(self.out))
+        self.assertEqual(again["folders"]["A"]["added"], 12345)
+        self.assertEqual(again["lookups"]["artists"]["somekey"]["mbid"], "kept")
+
+
+class Locking(unittest.TestCase):
+    def test_a_second_scan_waits_for_none_and_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "music").mkdir()
+            out = Path(root) / "out"
+            out.mkdir()
+            with state_store.Lock(str(out)):
+                with self.assertRaises(state_store.LockError):
+                    quiet(scanner_cli.scan, str(Path(root) / "music"), str(out), lookups=False)
+            quiet(scanner_cli.scan, str(Path(root) / "music"), str(out), lookups=False)
+            self.assertFalse((out / state_store.LOCK_FILE).exists())
+
+    def test_the_lock_of_a_process_that_is_gone_is_stale(self):
+        with tempfile.TemporaryDirectory() as out:
+            with open(os.path.join(out, state_store.LOCK_FILE), "w", encoding="utf-8") as lock_file:
+                json.dump({"host": socket.gethostname(), "pid": 2 ** 22 + 12345}, lock_file)
+            with state_store.Lock(out):
+                pass
+
+    def test_the_command_line_reports_a_held_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "music").mkdir()
+            out = Path(root) / "out"
+            out.mkdir()
+            with state_store.Lock(str(out)), patch.object(scanner_cli.logging, "basicConfig"):
+                code = quiet(scanner_cli.main, [str(Path(root) / "music"), "--destpath", str(out), "--no-lookup"])
+            self.assertEqual(code, 1)
+
+
+class Debug(unittest.TestCase):
+    def test_debug_logs_each_step_to_stdout(self):
+        with tempfile.TemporaryDirectory() as root:
+            music = Path(root) / "music" / "Damnation"
+            music.mkdir(parents=True)
+            write_flac(music / "01.flac", 10, {"title": "W", "artist": "Opeth", "album": "Damnation"})
+            output = io.StringIO()
+            logger = scanner_cli.log
+            self.addCleanup(lambda: (logger.handlers.clear(), logger.setLevel(logging.NOTSET)))
+            with patch.object(scanner_cli.logging, "basicConfig"), patch.object(sys, "stdout", output):
+                scanner_cli.main([str(Path(root) / "music"), "--destpath", str(Path(root) / "out"), "--no-lookup", "--debug"])
+            text = output.getvalue()
+            self.assertIn("Folder 'Damnation' is parsed: new folder", text)
+            self.assertIn("Folder 1 of 1 'Damnation': 1 files, 1 tracks in ", text)
+            self.assertIn("1 of 1 files done, about 0 s left", text)
+            self.assertIn("node-music.v2.json (", text)
+
+    def test_debug_lines_stay_out_of_the_log_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            logfile = os.path.join(root, "scanner.log")
+            root_logger = logging.getLogger()
+            saved = (list(root_logger.handlers), root_logger.level)
+            root_logger.handlers = []
+
+            def restore():
+                for handler in root_logger.handlers:
+                    handler.close()
+                root_logger.handlers, level = saved
+                root_logger.setLevel(level)
+                scanner_cli.log.handlers.clear()
+                scanner_cli.log.setLevel(logging.NOTSET)
+
+            self.addCleanup(restore)
+            with patch.object(sys, "stdout", io.StringIO()) as output:
+                scanner_cli.configure_logging(True, logfile)
+                scanner_cli.log.debug("a step")
+                logging.getLogger("scanner.lookup").debug("a request")
+                logging.getLogger("scanner_cli").error("a broken file")
+            with open(logfile, encoding="utf-8") as log_file:
+                written = log_file.read()
+            self.assertNotIn("a step", written)
+            self.assertNotIn("a request", written)
+            self.assertIn("a broken file", written)
+            self.assertIn("a step", output.getvalue())
+            self.assertIn("a request", output.getvalue())
+
+    def test_without_debug_no_step_is_logged(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "music").mkdir()
+            output = io.StringIO()
+            self.addCleanup(lambda: scanner_cli.log.setLevel(logging.NOTSET))
+            with patch.object(scanner_cli.logging, "basicConfig"), patch.object(sys, "stdout", output):
+                scanner_cli.main([str(Path(root) / "music"), "--destpath", str(Path(root) / "out"), "--no-lookup"])
+            self.assertNotIn("scanner Scanning", output.getvalue())
+
+
+class ProgressFile(unittest.TestCase):
+    def progress(self):
+        self.now = 0.0
+        self.file = io.StringIO()
+        self.writes = []
+        real_write = self.file.write
+        self.file.write = lambda text: (self.writes.append(text), real_write(text))[1]
+        return scanner_cli.Progress(self.file, clock=lambda: self.now)
+
+    def test_whole_percentages_as_they_go_up_and_only_changes(self):
+        progress = self.progress()
+        for done in range(0, 1001):
+            progress.update(done, 1000)
+        self.assertEqual(self.writes, [str(n) for n in range(0, 101)])
+
+    def test_a_fraction_at_least_every_10_seconds(self):
+        progress = self.progress()
+        progress.update(0, 100000)
+        self.now = 9.0
+        progress.update(300, 100000)
+        self.assertEqual(self.file.getvalue(), "0")
+        self.now = 10.0
+        progress.update(371, 100000)
+        self.assertEqual(self.file.getvalue(), "0.37")
+        self.now = 15.0
+        progress.update(600, 100000)
+        self.assertEqual(self.file.getvalue(), "0.37")
+        # the whole percentage once it goes up, never back to a lower value
+        progress.update(1000, 100000)
+        self.assertEqual(self.file.getvalue(), "1")
+
+    def test_a_fraction_never_rounds_up_to_100(self):
+        progress = self.progress()
+        progress.update(99, 100)
+        self.now = 10.0
+        progress.update(99999, 100000)
+        self.assertEqual(self.file.getvalue(), "99.99")
+
+    def test_the_lookup_counts_again_with_its_prefix(self):
+        progress = self.progress()
+        progress.update(10, 10)
+        progress.phase()
+        progress.update(0, 4, "lookup:")
+        progress.update(1, 4, "lookup:")
+        self.assertEqual(self.writes[-2:], ["lookup:0", "lookup:25"])
+
+
+class TimeLeft(unittest.TestCase):
+    def test_the_rest_at_the_pace_so_far(self):
+        from scanner._utils import time_left
+        self.assertEqual(time_left(60, 100, 1100), "10 min 0 s")
+        self.assertEqual(time_left(30, 3000, 32543), "4 min 55 s")
+        self.assertEqual(time_left(10, 1, 1000), "2 h 46 min")
+        self.assertEqual(time_left(0, 0, 10), "unknown")
+
+
+class FakeFetch:
+    """MusicBrainz answers by query; a list gives answers in turn."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.urls = []
+
+    def __call__(self, url, headers):
+        self.urls.append(url)
+        self.headers = headers
+        for needle, answer in self.answers.items():
+            if needle in url:
+                if isinstance(answer, list):
+                    answer = answer.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                status, body, extra = answer if len(answer) == 3 else (*answer, {})
+                return status, extra, json.dumps(body).encode()
+        return 200, {}, b"{}"
+
+
+def musicbrainz(fetch, sleeps=None):
+    clock = iter(range(0, 10 ** 6))
+    return lookup.MusicBrainz("3.0.0", fetch=fetch, sleep=(sleeps.append if sleeps is not None else lambda s: None),
+                              clock=lambda: next(clock) * 0.1)
+
+
+class Lookups(unittest.TestCase):
+    def test_only_an_exact_name_counts(self):
+        fetch = FakeFetch({"artist%3A%22Opeth": (200, {"artists": [{"name": "Opeth Tribute", "id": "x"}, {"name": "opeth", "id": "o"}]}),
+                           "artist%3A%22Nobody": (200, {"artists": [{"name": "Somebody", "id": "s"}]})})
+        brainz = musicbrainz(fetch)
+        self.assertEqual(brainz.artist("Opeth"), "o")
+        self.assertIsNone(brainz.artist("Nobody"))
+        self.assertIn("scanner.py/3.0.0", fetch.headers["User-Agent"])
+
+    def test_a_release_needs_its_title_and_credit(self):
+        fetch = FakeFetch({"release%3A": (200, {"releases": [
+            {"title": "Damnation", "id": "wrong", "artist-credit": [{"name": "Someone"}]},
+            {"title": "Damnation", "id": "right", "artist-credit": [{"name": "Opeth"}]},
+        ]})})
+        self.assertEqual(musicbrainz(fetch).release("Opeth", "Damnation"), "right")
+
+    def test_requests_are_a_second_apart_and_retries_follow_retry_after(self):
+        sleeps = []
+        fetch = FakeFetch({"artist": [(503, {}, {"Retry-After": "3"}), (200, {"artists": [{"name": "A", "id": "a"}]})]})
+        # the retry waits 3 seconds, so no second wait for the interval
+        clock_values = iter([0.0, 0.1, 5.0, 5.0, 5.1])
+        brainz = lookup.MusicBrainz("3.0.0", fetch=fetch, sleep=sleeps.append, clock=lambda: next(clock_values))
+        self.assertEqual(brainz.artist("A"), "a")
+        self.assertEqual(sleeps, [3.0])
+        brainz2 = lookup.MusicBrainz("3.0.0", fetch=FakeFetch({}), sleep=sleeps.append, clock=iter([0.0, 0.0, 0.25, 0.25, 0.3]).__next__)
+        brainz2.artist("A")
+        brainz2.artist("B")
+        self.assertAlmostEqual(sleeps[-1], 0.75)
+
+    def test_an_unreachable_server_stops_the_lookup(self):
+        fetch = FakeFetch({"artist": OSError("no network")})
+        with self.assertRaises(lookup.LookupUnavailable):
+            musicbrainz(fetch).artist("A")
+
+    def scan_with(self, root, fetch, **options):
+        quiet(scanner_cli.scan, str(Path(root) / "music"), str(Path(root) / "out"), musicbrainz=musicbrainz(fetch), **options)
+        return read_collection(Path(root) / "out")
+
+    def library(self, root):
+        music = Path(root) / "music" / "Damnation"
+        music.mkdir(parents=True)
+        write_flac(music / "01.flac", 10, {"title": "Windowpane", "artist": "Opeth", "album": "Damnation", "tracknumber": "1"})
+
+    def test_a_scan_looks_up_missing_ids_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.library(root)
+            fetch = FakeFetch({"artist%3A%22Opeth": (200, {"artists": [{"name": "Opeth", "id": "opeth-id"}]}),
+                               "release%3A": (200, {"releases": []})})
+            document = self.scan_with(root, fetch)
+            (artist,) = document["artists"].values()
+            self.assertEqual(artist["mbid"], "opeth-id")
+            self.assertEqual(len(fetch.urls), 2)
+            self.assertEqual((Path(root) / "out" / "progress.txt").read_text(), "100")
+            # found and missed alike: not searched again at the next scan
+            self.scan_with(root, fetch)
+            self.assertEqual(len(fetch.urls), 2)
+
+    def test_a_miss_is_searched_again_after_30_days(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.library(root)
+            fetch = FakeFetch({})
+            self.scan_with(root, fetch)
+            saved = state_store.load(str(Path(root) / "out"))
+            for kind in ("artists", "albums"):
+                for entry in saved["lookups"][kind].values():
+                    entry["checked"] -= 31 * lookup.DAY_MS
+            state_store.save(str(Path(root) / "out"), saved)
+            self.scan_with(root, fetch)
+            self.assertEqual(len(fetch.urls), 4)
+
+    def test_without_network_the_scan_still_writes_the_collection(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.library(root)
+            document = self.scan_with(root, FakeFetch({"": OSError("no network")}))
+            self.assertEqual(len(document["albums"]), 1)
+            saved = state_store.load(str(Path(root) / "out"))
+            self.assertEqual(saved["lookups"]["artists"], {})
+
+    def test_no_lookup_makes_no_requests(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.library(root)
+            fetch = FakeFetch({})
+            self.scan_with(root, fetch, lookups=False)
+            self.assertEqual(fetch.urls, [])
+
+    def test_lookup_only_needs_an_earlier_scan_and_does_not_parse(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.library(root)
+            fetch = FakeFetch({"artist%3A%22Opeth": (200, {"artists": [{"name": "Opeth", "id": "opeth-id"}]})})
+            with self.assertRaises(ValueError):
+                self.scan_with(root, fetch, lookup_only=True)
+            self.scan_with(root, fetch, lookups=False)
+            with patch.object(scanner_cli, "parse_file") as parse:
+                document = self.scan_with(root, fetch, lookup_only=True)
+            parse.assert_not_called()
+            self.assertEqual(next(iter(document["artists"].values()))["mbid"], "opeth-id")
+
+    def test_an_id_from_the_tags_is_never_looked_up(self):
+        with tempfile.TemporaryDirectory() as root:
+            music = Path(root) / "music" / "Damnation"
+            music.mkdir(parents=True)
+            write_flac(music / "01.flac", 10, {"title": "W", "artist": "Opeth", "album": "Damnation",
+                                               "musicbrainz_artistid": "tag-id", "musicbrainz_albumid": "album-id"})
+            fetch = FakeFetch({})
+            document = self.scan_with(root, fetch)
+            self.assertEqual(fetch.urls, [])
+            self.assertEqual(next(iter(document["artists"].values()))["mbid"], "tag-id")
+
+
+if __name__ == "__main__":
+    unittest.main()
