@@ -586,6 +586,43 @@ class Lookups(unittest.TestCase):
         brainz2.artist("B")
         self.assertAlmostEqual(sleeps[-1], 0.75)
 
+    def test_a_short_retry_after_still_backs_off(self):
+        # MusicBrainz shedding load says Retry-After: 1 every time
+        now = [0.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        busy = (503, {}, {"Retry-After": "1", "X-RateLimit-Who": "search-shed"})
+        fetch = FakeFetch({"artist": [busy, busy, busy, (200, {"artists": [{"name": "A", "id": "a"}]})]})
+        brainz = lookup.MusicBrainz("3.0.0", fetch=fetch, sleep=sleep, clock=lambda: now[0])
+        self.assertEqual(brainz.artist("A"), "a")
+        # the retry delays; the time between requests (2, 4, 8 s) adds what
+        # the delay leaves
+        self.assertEqual(sleeps, [1, 1, 2, 2, 4, 4])
+
+    def test_a_busy_server_stops_the_lookup_after_a_while(self):
+        sleeps = []
+        busy = (503, {}, {"Retry-After": "1", "X-RateLimit-Who": "search-shed"})
+        fetch = FakeFetch({"artist": [busy] * (lookup.RETRIES + 1)})
+        with self.assertRaises(lookup.LookupUnavailable) as caught:
+            musicbrainz(fetch, sleeps).artist("A")
+        self.assertIn("search-shed", str(caught.exception))
+        self.assertEqual(len(fetch.urls), lookup.RETRIES + 1)
+        # 1 + 2 + 4 + … capped at a minute: about two minutes in all
+        self.assertGreaterEqual(sum(s for s in sleeps if s >= 1), 120)
+
+    def test_requests_are_further_apart_after_a_503_until_answers_come(self):
+        fetch = FakeFetch({"artist": [(503, {}, {}), (200, {})] + [(200, {})] * 20})
+        brainz = musicbrainz(fetch)
+        brainz.artist("A")
+        self.assertGreater(brainz.interval, brainz.base_interval)
+        for _ in range(20):
+            brainz.artist("A")
+        self.assertEqual(brainz.interval, brainz.base_interval)
+
     def test_an_unreachable_server_stops_the_lookup(self):
         fetch = FakeFetch({"artist": OSError("no network")})
         with self.assertRaises(lookup.LookupUnavailable):

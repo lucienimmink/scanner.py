@@ -78,8 +78,11 @@ MusicBrainz by name after the scan: the artist name, or the album title with
 its album artist. Only an exact match counts, as a guess can name the wrong
 artist. It sends one request a second, as MusicBrainz asks. Each answer is
 kept in the state file: a found ID is not searched again, and a name that was
-not found is searched again after 30 days. Without network the lookup stops
-and the scan still writes the collection.
+not found is searched again after 30 days. When MusicBrainz is busy (HTTP
+503, which it also sends to everyone while it sheds search load), the
+scanner waits longer between tries and between requests; after about two
+minutes without an answer, or without network, the lookup stops until the
+next scan. The collection is written either way.
 
 ## Output format
 

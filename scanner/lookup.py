@@ -3,8 +3,11 @@
 name. Only an exact match counts: a guess can name the wrong artist.
 
 MusicBrainz allows one request a second, counted here from the previous
-answer, and asks for a User-Agent naming the program; temporary errors are
-retried, following Retry-After.
+answer, and asks for a User-Agent naming the program. When it is busy it
+answers 503, also when it sheds search load for everyone, with a
+Retry-After of a second that is too short then: retries back off
+exponentially, at least as long as Retry-After, and after a 503 requests
+are further apart until answers come again.
 """
 
 import json
@@ -22,8 +25,13 @@ PROJECT = "https://github.com/lucienimmink/scanner.py"
 # a name that was not found is searched again after this many days
 MISS_RETRY_DAYS = 30
 RETRY_STATUS = (429, 502, 503, 504)
-RETRIES = 4
-MAX_RETRY_DELAY = 30
+# 1, 2, 4 … 60 seconds: about two minutes before the lookup stops
+RETRIES = 7
+MAX_RETRY_DELAY = 60
+# after a 503 the time between requests doubles up to this, and shrinks back
+# by SPEED_UP with each answer
+MAX_INTERVAL = 8.0
+SPEED_UP = 0.9
 DAY_MS = 24 * 60 * 60 * 1000
 
 log = logging.getLogger("scanner.lookup")
@@ -48,12 +56,15 @@ def _fetch(url, headers, timeout=10):
 
 
 def _retry_delay(retry_after, retry):
+    """Exponential, and at least Retry-After (in seconds; a date counts as
+    none)."""
+    delay = 2 ** retry
     if retry_after:
         try:
-            return min(max(0.0, float(retry_after)), MAX_RETRY_DELAY)
+            delay = max(delay, float(retry_after))
         except ValueError:
             pass
-    return min(2 ** retry, MAX_RETRY_DELAY)
+    return min(delay, MAX_RETRY_DELAY)
 
 
 class MusicBrainz:
@@ -65,6 +76,7 @@ class MusicBrainz:
         self.fetch = fetch
         self.sleep = sleep
         self.clock = clock
+        self.base_interval = interval
         self.interval = interval
         self.last = None
 
@@ -90,15 +102,20 @@ class MusicBrainz:
             # can take seconds to answer, and counts from there
             self.last = self.clock()
             log.debug("GET %s: HTTP %s in %d ms", url, status, (self.last - began) * 1000)
-            if status == 200:
-                return json.loads(body)
             if status in RETRY_STATUS:
+                headers = headers or {}
+                self.interval = min(self.interval * 2, MAX_INTERVAL)
                 if retry == RETRIES:
-                    raise LookupUnavailable("MusicBrainz answered HTTP {}".format(status))
-                delay = _retry_delay((headers or {}).get("Retry-After"), retry)
-                log.debug("Retrying in %.1f s", delay)
+                    reason = headers.get("X-RateLimit-Who")
+                    raise LookupUnavailable("MusicBrainz is busy (HTTP {}{}) and stayed so for {} tries".format(
+                        status, ", " + reason if reason else "", RETRIES + 1))
+                delay = _retry_delay(headers.get("Retry-After"), retry)
+                log.debug("Retrying in %.1f s; requests now %.1f s apart", delay, self.interval)
                 self.sleep(delay)
                 continue
+            self.interval = max(self.base_interval, self.interval * SPEED_UP)
+            if status == 200:
+                return json.loads(body)
             # a query MusicBrainz does not take: nothing found
             return {}
         return {}

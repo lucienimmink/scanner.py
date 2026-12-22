@@ -421,7 +421,7 @@ def run_lookup(destpath, state, document, musicbrainz, progress, logger):
     try:
         found = lookup.run(document, state["lookups"], musicbrainz, now, report_progress)
     except lookup.LookupUnavailable as error:
-        print("MusicBrainz cannot be reached, trying again at the next scan: {}".format(error), file=sys.stderr)
+        print("MusicBrainz lookup stopped, trying again at the next scan: {}".format(error), file=sys.stderr)
         logger.warning("MusicBrainz lookup stopped: %s", error)
     log.debug("Lookup took %.1f s", time.monotonic() - began)
     save_state(destpath, state)
