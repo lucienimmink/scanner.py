@@ -47,3 +47,4 @@ node-music.v2.json
 .scanner.lock
 *.partial
 output/
+scanner.log
