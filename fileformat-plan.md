@@ -1,7 +1,8 @@
 # Plan: v2 library format and incremental scans
 
-Status: the scanner parts (steps 1 to 3 of Order of work) are implemented; the
-other programs are not yet. Updated 2026-12-22 with the decisions below.
+Status: scanner 3.0.0 implements its part (steps 1 to 3 of Order of work).
+Each of the other programs has a plan of its own in its repository (see Plans
+per repository). Updated 2026-12-22.
 
 ## Summary
 
@@ -27,12 +28,14 @@ where every tag read goes over the network.
 | MusicBrainz IDs | Owned by the scanner: from tags, else a lookup by name that runs automatically after every scan. `--lookup-only` runs just the lookup. |
 | art-downloader | Only downloads missing art. Artists need an ID; albums without an ID still get a name-based art search. It reads the file and never writes it. |
 
-## What the scanner does today
+## Format 1, which v2 replaces
 
-- `node-music.json` is one flat array with one object per track. Album fields
+Scanner 2.x wrote this, and every consumer still reads it.
+
+- `node-music.json` was one flat array with one object per track. Album fields
   (album, albumartist, year, albumgain, MusicBrainz IDs) are repeated on every
   track.
-- Each record is written with `indent=2`. At about 694 bytes a track, the
+- Each record was written with `indent=2`. At about 694 bytes a track, the
   maintainer's collection is roughly 22.6 MB (estimate from the README sample).
 - `id` is base64 of albumartist + album + disc + number + title + type. It
   survives a file move, it changes when the file is retagged, and it is about
@@ -44,7 +47,7 @@ where every tag read goes over the network.
 - Cue sheets are resolved inside one folder: a `FILE` falls back to the only
   audio file in the folder, and sibling sheets number the discs.
 
-## How consumers use the file today
+## How consumers use format 1
 
 | Consumer | Use |
 | --- | --- |
@@ -138,10 +141,10 @@ artist-credit model.
 | Collab with ARTISTS tags | Link each artist. The album or track shows under each of them; the credit string still shows the full name. |
 | Collab without ARTISTS tags | "A & B" stays one artist. No splitting on "&", "," or "feat.": that breaks names such as Simon & Garfunkel. |
 | VA album with an album artist | Group by album artist as usual. |
-| VA album without an album artist | Group by folder + album title, not by track artist, so the album doesn't split into one album per track artist. Link it to a reserved Various Artists entity. |
-| Compilation flag set | Read TCMP (MP3), `cpil` (M4A) or COMPILATION (FLAC/Ogg) and set `compilation: true`. The scanner doesn't read this flag yet. |
+| VA album without an album artist | Group by folder + album title, not by track artist, so the album doesn't split into one album per track artist. With one track artist, that artist is the album artist; with several, or with the compilation flag, link it to a reserved Various Artists entity. |
+| Compilation flag set | Read TCMP (MP3), `cpil` (M4A) or COMPILATION (FLAC/Ogg) and set `compilation: true`. |
 | Artist only on other people's albums | "Appears on" comes from the track → artist links. The client derives it; it isn't stored twice. |
-| Track without an album tag | Goes into one album per folder with `title: null`. |
+| Track without an album tag | Goes into one album per folder, without a `title`. |
 
 ### Album and artist keys
 
@@ -175,7 +178,7 @@ inputs stay the same; only the encoding changes.
    The scanner still checks for duplicates and reports any it finds.
 4. **Every track gets an ID.** When the tag-based formula has nothing to work
    with (no artist and no album artist), the ID comes from the relative path,
-   plus `start` for a cue track. Today such tracks have no ID, and MusicDBCore
+   plus `start` for a cue track. In format 1 such tracks have no ID, and MusicDBCore
    keeps only one of them.
 
 A retag still changes the ID, as it does now.
@@ -202,7 +205,7 @@ the README sample track:
 
 | Change | Bytes per track | Saving |
 | --- | --- | --- |
-| Today (`indent=2`) | 694 | |
+| Format 1 (`indent=2`) | 694 | |
 | Compact JSON | 589 | 15% |
 | Album fields moved to the album | 409 | 41% |
 | Folder moved to the album, 16-character ID | ~300 (estimate) | ~55% |
@@ -285,7 +288,7 @@ Two things matter over SMB:
 
 ### Album `modified`
 
-Today `modified` is the folder's mtime. Adding a cover image changes it, which
+In format 1 `modified` is the folder's mtime. Adding a cover image changes it, which
 puts an old album back at the top of "latest additions". The state file's
 `added` time can replace it: the first time the scanner saw the folder. On the
 first v2 scan, `added` starts as the folder's mtime, so the order stays the
@@ -304,7 +307,7 @@ a rename.
    scanner reads them today. An ID from a tag always wins.
 2. **Lookup, after every scan.** For an artist or album with no ID in its tags, the
    scanner searches MusicBrainz by name: the artist name, or the album artist
-   plus album title. This is the lookup art-downloader does today, moved into
+   plus album title. This is the lookup art-downloader used to do (until commit 61b160b), moved into
    the scanner, with MusicBrainz only. The Last.fm fallback is dropped, because
    it needs an API key.
 
@@ -381,8 +384,10 @@ or are missing. That shows where tagging with Picard would help.
 
 ### Art without an ID
 
-Albums without an ID keep getting art from a name search in art-downloader
-(see below). Today that covers about 350 of the maintainer's 2,437 albums.
+Albums without an ID get art from a name search in art-downloader (see
+below), about 350 of the maintainer's 2,437 albums. art-downloader 1.14.2
+does not do this: since commit 61b160b it skips every album without an ID, so
+v2 has to add the search back.
 Artists without an ID get no artist art from art-downloader, because the
 artist art providers need an ID; JSMusicDB still looks for art in the browser.
 
@@ -399,13 +404,14 @@ no MusicBrainz ID lookups and writes nothing back into the file.
    an album split into `CD1/` and `CD2/`, that is the parent folder, so one
    cover serves both discs.
 4. For each album without an `mbid`: search for a cover by album artist and
-   title (Deezer, then Last.fm), as today. The art file is named after the
+   title (Deezer, then Last.fm), as before commit 61b160b. The art file is named after the
    album key from the file, because there is no ID to name it after.
 5. Skip, and report, artists without an ID.
 
 Already done: the MusicBrainz and Last.fm ID lookups are gone (commit
 61b160b) and art-downloader no longer writes the music file (commit
-db3916a). What's left for v2 is reading the new format. `output/albums.json`
+db3916a). What's left for v2 is reading the new format and adding back the
+name search for albums without an ID. `output/albums.json`
 stays, as the cache of the name search: album key → art URL, without IDs.
 `LASTFMAPIKEY` is still needed for that search. `MUSIC_FILE` defaults to
 `node-music.v2.json`.
@@ -465,8 +471,9 @@ The first scan with 3.0.0 is a full scan, since there is no state file yet.
 3. Done: the lookup pass, `--lookup-only` and `--no-lookup`.
 4. art-downloader on v2, downloading only.
 5. MusicDBCore 4.0.0 on the v2 format.
-6. node-mp3stream 7.0.0 and JSMusicDB, released together.
-7. Later: change feed, watch mode, parallel parsing.
+6. The API spec, then node-mp3stream 7.0.0 and JSMusicDB, released together.
+7. jsmusicdb-plugins: check the plugins against the new release.
+8. Later: change feed, watch mode, parallel parsing.
 
 ## Later options
 
@@ -479,7 +486,47 @@ The first scan with 3.0.0 is a full scan, since there is no state file yet.
 - **Parallel parsing.** `multiprocessing` for the files that do need parsing.
   Over SMB the gain depends on the network rather than the CPU.
 
+## Plans per repository
+
+| Repository | Plan |
+| --- | --- |
+| art-downloader | `fileformat-v2-plan.md` |
+| MusicDBCore | `fileformat-v2-plan.md` |
+| node-mp3stream-openapi-spec | `fileformat-v2-plan.md` |
+| node-mp3stream | `fileformat-v2-plan.md` |
+| JSMusicDB | `docs/fileformat-v2-plan.md` |
+| jsmusicdb-plugins | `docs/fileformat-v2-plan.md` |
+
+Writing those plans turned up details this plan didn't cover:
+
+- **Paths.** A track's path on the server is now `folder + "/" + file`, or
+  only `file` when `folder` is `""`. MusicDBCore puts it together, so
+  `MediaSource.url`, `POST /api/media` and a plugin's `track.file` get the
+  same path as in format 1.
+- **Keys and routes.** JSMusicDB looks artists up as
+  `mdb.artists[escapedName]` and albums as `mdb.albums["artist|album"]` in
+  about 20 places, and its URLs are made of those names. MusicDBCore 4.0.0
+  keeps those maps and their keys, so URLs and bookmarks keep working, and
+  adds the file's keys (`Artist.key`, `Album.key`, `artistsByKey`,
+  `albumsByKey`). Two artists whose sort names are the same, which v2 can
+  now tell apart by MusicBrainz ID, get a suffix on the second one's
+  `escapedName`.
+- **Converting v1 IDs.** Two places in JSMusicDB find a track by an ID that
+  someone saved: `tracksByIds` (playlist sources) and the plugin host's
+  `library.track(id)`. Both are async, so they convert with
+  `crypto.subtle`. MusicDBCore exports the conversion
+  (`trackIdFromV1(id): Promise<string>`), and `getTrackById` stays
+  synchronous.
+- **A scan the lock blocks.** The scanner used to exit with 1 both when the
+  scan failed and when another scan held the lock (a cron scan on the NAS,
+  say). node-mp3stream couldn't tell those apart, and would report an error
+  and drop the upload's `--only` scan. Done: the scanner now exits with 75
+  (`EX_TEMPFAIL`) for a held lock, and node-mp3stream tries again a minute
+  later. That ships in scanner 3.0.1.
+- **Webhook receivers.** webhook-scrobbler sends the track `id`, so a
+  receiver that saved v1 IDs sees new ones after the upgrade. The plugin's
+  docs say how to convert them.
+
 ## Open questions
 
-None at the moment. The scanner, node-mp3stream, MusicDBCore/JSMusicDB, the
-plugins and art-downloader are the only programs that use the file.
+None at the moment.
