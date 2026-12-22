@@ -414,7 +414,8 @@ class Locking(unittest.TestCase):
             out.mkdir()
             with state_store.Lock(str(out)), patch.object(scanner_cli.logging, "basicConfig"):
                 code = quiet(scanner_cli.main, [str(Path(root) / "music"), "--destpath", str(out), "--no-lookup"])
-            self.assertEqual(code, 1)
+            self.assertEqual(code, scanner_cli.EXIT_LOCKED)
+            self.assertEqual(code, 75)
 
 
 class Debug(unittest.TestCase):

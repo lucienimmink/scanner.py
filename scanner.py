@@ -576,6 +576,10 @@ def configure_logging(debug, logfile="scanner.log"):
         log.addHandler(handler)
 
 
+# Exit code when another scan holds the lock: EX_TEMPFAIL, try again later.
+EXIT_LOCKED = 75
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
@@ -640,7 +644,10 @@ def main(argv=None):
             lookups=not args.no_lookup,
             lookup_only=args.lookup_only,
         )
-    except (state_store.LockError, ValueError) as error:
+    except state_store.LockError as error:
+        print("Error: {}".format(error), file=sys.stderr)
+        return EXIT_LOCKED
+    except ValueError as error:
         print("Error: {}".format(error), file=sys.stderr)
         return 1
     return 0

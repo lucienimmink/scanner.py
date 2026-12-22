@@ -65,7 +65,8 @@ can share one destination: SMB reports times less precisely. While parsing, the
 state is saved at least once a minute, and when the scan is stopped (Ctrl+C,
 an error), so the next scan parses only the folders that were not done yet.
 The collection itself is written when parsing is complete. Two scans of
-one destination never run at once: the second stops with an error. A lock
+one destination never run at once: the second stops with an error and
+exit code 75 (`EX_TEMPFAIL`), so a caller can try again later. A lock
 left behind by a scan that died is removed when its process is gone, or
 after 24 hours.
 
