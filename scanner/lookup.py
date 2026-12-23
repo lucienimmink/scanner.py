@@ -692,26 +692,32 @@ def configured(version, canonical=None, environ=None, **options):
     return Sources(sources)
 
 
-def _due(entry, now, refreshed=0):
+def _due(entry, now, refreshed=0, names=None):
     """Whether a key is to be searched: never searched, not found more than
-    MISS_RETRY_DAYS ago, or not found before the local data last changed."""
+    MISS_RETRY_DAYS ago, not found before the local data last changed, or
+    not found without asking one of the sources names (a miss an earlier
+    scanner stored does not say which it asked: it is searched again once)."""
     if not entry:
         return True
     if entry.get("mbid"):
         return False
     checked = entry.get("checked") or 0
+    if names is not None and set(names) - set(entry.get("sources") or []):
+        return True
     return now - checked > MISS_RETRY_DAYS * DAY_MS or checked < refreshed
 
 
-def candidates(document, lookups, now, refreshed=0):
-    """The artists and albums to search for: (kind, key, entry)."""
+def candidates(document, lookups, now, refreshed=0, names=None):
+    """The artists and albums to search for: (kind, key, entry). With names,
+    the sources there are: a miss is searched again when one of them was
+    not asked."""
     found = []
     for key, artist in document["artists"].items():
-        if not artist.get("mbid") and _due(lookups["artists"].get(key), now, refreshed):
+        if not artist.get("mbid") and _due(lookups["artists"].get(key), now, refreshed, names):
             found.append(("artists", key, artist))
     for key, album in document["albums"].items():
         if (not album.get("mbid") and album.get("title") and album.get("credit")
-                and _due(lookups["albums"].get(key), now, refreshed)):
+                and _due(lookups["albums"].get(key), now, refreshed, names)):
             found.append(("albums", key, album))
     return found
 
@@ -746,7 +752,7 @@ def run(document, lookups, sources, now, progress=lambda done, total: None, stat
     if status is not None:
         sources.status = status
     status = sources.status
-    todo = candidates(document, lookups, now, sources.refreshed)
+    todo = candidates(document, lookups, now, sources.refreshed, sources.names)
     if todo:
         sources.prepare(todo)
     by_artist = recordings_by_artist(document) if todo else {}
@@ -765,7 +771,7 @@ def run(document, lookups, sources, now, progress=lambda done, total: None, stat
         if mbid:
             lookups[kind][key] = {"mbid": mbid, "checked": now, "source": source}
         elif complete:
-            lookups[kind][key] = {"mbid": None, "checked": now}
+            lookups[kind][key] = {"mbid": None, "checked": now, "sources": sources.names}
         log.debug(
             "%s %d of %d, %s: %s; about %s left",
             "Artist" if kind == "artists" else "Album",

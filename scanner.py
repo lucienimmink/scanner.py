@@ -464,7 +464,7 @@ def run_lookup(destpath, state, document, sources, progress, logger):
     if not isinstance(sources, lookup.Sources):
         sources = lookup.Sources([sources])
     now = int(time.time() * 1000)
-    todo = len(lookup.candidates(document, state["lookups"], now, sources.refreshed))
+    todo = len(lookup.candidates(document, state["lookups"], now, sources.refreshed, sources.names))
     if not todo:
         return document
     print("Looking up {} MusicBrainz IDs with {}".format(todo, ", ".join(sources.names)))

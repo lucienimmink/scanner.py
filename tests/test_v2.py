@@ -875,7 +875,8 @@ class CanonicalData(unittest.TestCase):
                 # the release most recordings name
                 self.assertEqual(document["albums"]["b1"]["mbid"], "damnation-id")
                 self.assertEqual(document["albums"]["b2"]["mbid"], "va-id")
-                self.assertEqual(lookups["albums"]["b3"], {"mbid": None, "checked": 1000})
+                self.assertEqual(lookups["albums"]["b3"], {"mbid": None, "checked": 1000,
+                                                           "sources": ["canonical data", "ListenBrainz", "MusicBrainz"]})
 
     def answers(self, sources):
         document, lookups = self.document(), {"artists": {}, "albums": {}}
@@ -932,6 +933,35 @@ class CanonicalData(unittest.TestCase):
             self.assertEqual(lookups["artists"]["a1"]["source"], "canonical data")
             # only what the dump has not: Twin, A & B and the album Nothing
             self.assertEqual(len(fetch.urls), 3)
+
+    def test_a_miss_is_searched_again_with_a_source_that_was_not_asked(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = self.dump(root)
+            local = lookup.Sources([lookup.Canonical(lookup.find_canonical(folder))])
+            # after the dump was put in place
+            first = local.refreshed + 1000
+            lookups = {"artists": {}, "albums": {}}
+            lookup.run(self.document(), lookups, local, first)
+            self.assertEqual(lookups["artists"]["a2"], {"mbid": None, "checked": first, "sources": ["canonical data"]})
+            # the same sources: not again
+            self.assertEqual(lookup.candidates(self.document(), lookups, first + 1, local.refreshed, local.names), [])
+            # a web service besides: the misses are asked again, the IDs found are not
+            fetch = FakeFetch({"artist%3A%22Twin": (200, {"artists": [{"name": "Twin", "id": "twin-id"}]})})
+            sources = lookup.configured("3", folder, environ={}, fetch=fetch, sleep=lambda s: None)
+            todo = lookup.candidates(self.document(), lookups, first + 1, sources.refreshed, sources.names)
+            self.assertEqual(sorted(key for _kind, key, _entry in todo), ["a2", "a3", "b3"])
+            document = self.document()
+            lookup.run(document, lookups, sources, first + 1)
+            self.assertEqual(document["artists"]["a2"]["mbid"], "twin-id")
+            self.assertEqual(lookups["artists"]["a3"]["sources"], ["canonical data", "MusicBrainz"])
+            self.assertEqual(lookup.candidates(self.document(), lookups, first + 2, sources.refreshed, sources.names), [])
+
+    def test_a_miss_from_an_earlier_scanner_is_searched_again_once(self):
+        lookups = {"artists": {"a1": {"mbid": None, "checked": 1000}}, "albums": {}}
+        document = {"artists": {"a1": {"name": "Opeth"}}, "albums": {}}
+        self.assertEqual(len(lookup.candidates(document, lookups, 2000, 0, ["MusicBrainz"])), 1)
+        lookup.run(document, lookups, lookup.Sources([Fixed("MusicBrainz")]), 2000)
+        self.assertEqual(lookup.candidates(document, lookups, 3000, 0, ["MusicBrainz"]), [])
 
     def test_without_a_dump_the_web_services_are_used(self):
         with tempfile.TemporaryDirectory() as root:

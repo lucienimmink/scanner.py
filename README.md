@@ -111,10 +111,13 @@ token or key, that service is left out until the next scan, and the others
 go on; the lookup stops when none is left. The collection is written either
 way.
 
-Each answer is kept in the state file, with the source of a found ID: a
-found ID is not looked up again, and a name that was not found is looked up
-again after 30 days. A name is only kept as not found when every source
-answered: one left out is asked again at the next scan.
+Each answer is kept in the state file, with the source of a found ID and
+the sources asked for a name that was not found: a found ID is not looked up
+again, and a name that was not found is looked up again after 30 days, once
+the canonical data is newer, or as soon as a source is there that was not
+asked (a token or key set since, or the web services after the canonical
+data). A name is only kept as not found when every source answered: one
+left out is asked again at the next scan.
 
 While the lookup runs, `progress.txt` holds `lookup:<percent>` of its
 current step, and `lookup-progress.json` what it does, for a server to show
