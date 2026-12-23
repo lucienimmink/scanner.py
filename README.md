@@ -85,8 +85,11 @@ out. Download a dump from
 [data.metabrainz.org](https://data.metabrainz.org/pub/musicbrainz/canonical_data/)
 and extract it there (`tar --zstd -xf musicbrainz-canonical-dump-….tar.zst`):
 the scanner finds `canonical_musicbrainz_data.csv` in the folder or below
-it, the newest when there are several. It reads the file once per lookup,
-which takes about a second per million rows. An artist name must belong to
+it, the newest when there are several. The first lookup after a new dump
+reads it whole and writes an index of it next to it,
+`canonical-index.sqlite`: that takes a few minutes on a NAS, and later
+lookups take a moment. Without Python's `sqlite3`, or when the index cannot
+be written, each lookup reads the file whole. An artist name must belong to
 one artist only; an album takes the release that most of its recordings
 name, and a compilation is matched by the artists of its tracks. A name
 that was not found is looked up again once the file is newer.

@@ -589,6 +589,11 @@ EXIT_LOCKED = 75
 
 
 def main(argv=None):
+    # a caller such as node-mp3stream reads stdout through a pipe, which
+    # Python fills in blocks: every line would come only at the end
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(
         description=(
             "Scans a directory for music files and writes the collection "

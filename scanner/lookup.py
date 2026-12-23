@@ -35,7 +35,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from scanner._utils import time_left
+try:
+    import sqlite3
+except ImportError:  # a Python built without it reads the CSV whole
+    sqlite3 = None
+
+from scanner._utils import duration_text, time_left
 
 PROJECT = "https://github.com/lucienimmink/scanner.py"
 # a name that was not found is searched again after this many days
@@ -312,6 +317,9 @@ class LastFm(Source):
 
 
 CANONICAL_FILE = "canonical_musicbrainz_data.csv"
+INDEX_FILE = "canonical-index.sqlite"
+# a new version makes every index be written again
+INDEX_VERSION = 1
 CANONICAL_COLUMNS = ("id", "artist_credit_id", "artist_mbids", "artist_credit_name", "release_mbid",
                      "release_name", "recording_mbid", "recording_name", "combined_lookup", "score")
 
@@ -337,13 +345,19 @@ def _mbids(value):
 
 class Canonical:
     """The MetaBrainz canonical data dump: every recording with its
-    canonical release and artist credit. It is read once, before the first
-    question, keeping only the rows of the names asked about."""
+    canonical release and artist credit.
+
+    Parsing the CSV takes minutes on a slow machine, so the first lookup
+    after a new dump writes an index of it next to it (canonical-index.sqlite),
+    and later lookups ask that. Without sqlite3, or when the index cannot be
+    written, each lookup reads the CSV once, keeping only the rows of the
+    names asked about."""
 
     name = "canonical data"
 
     def __init__(self, path):
         self.path = path
+        self.index_path = os.path.join(os.path.dirname(path), INDEX_FILE)
         self.artists = {}
         self.releases = {}
         self.error = None
@@ -353,9 +367,30 @@ class Canonical:
         """When the dump was put in place, in ms."""
         return int(os.path.getmtime(self.path) * 1000)
 
+    def _rows(self):
+        """(artist credit, its artist MBIDs, release MBID, release name,
+        score) of each row of the CSV."""
+        csv.field_size_limit(1 << 24)
+        with open(self.path, newline="", encoding="utf-8", errors="replace") as source:
+            reader = csv.reader(source)
+            first = next(reader, None)
+            columns = first if first and "artist_credit_name" in first else list(CANONICAL_COLUMNS)
+            at = [columns.index(name) for name in
+                  ("artist_credit_name", "artist_mbids", "release_mbid", "release_name", "score")]
+            width = max(at)
+            body = reader if columns is first else itertools.chain([first] if first else [], reader)
+            for row in body:
+                if len(row) <= width:
+                    continue
+                try:
+                    score = int(row[at[4]])
+                except ValueError:
+                    score = 0
+                yield row[at[0]], row[at[1]], row[at[2]], row[at[3]], score
+
     def prepare(self, todo):
-        """Reads the dump for the artists and albums in todo: (kind, key,
-        entry) as candidates() gives them."""
+        """Finds the artists and albums in todo, (kind, key, entry) as
+        candidates() gives them, in the index or else in the CSV."""
         wanted_artists = set()
         # (release title, artist credit) -> the albums with that title and credit
         wanted_releases = {}
@@ -369,39 +404,16 @@ class Canonical:
                 credits.update(track["credit"] for track in entry.get("tracks") or [] if track.get("credit"))
             for credit in credits:
                 wanted_releases.setdefault((entry["title"].casefold(), credit.casefold()), set()).add(key)
-        artists = {}
-        votes = {}
         began = time.monotonic()
-        rows = 0
-        csv.field_size_limit(1 << 24)
         try:
-            with open(self.path, newline="", encoding="utf-8", errors="replace") as source:
-                reader = csv.reader(source)
-                first = next(reader, None)
-                columns = first if first and "artist_credit_name" in first else list(CANONICAL_COLUMNS)
-                index = {name: columns.index(name) for name in
-                         ("artist_mbids", "artist_credit_name", "release_mbid", "release_name", "score")}
-                width = max(index.values())
-                body = reader if columns is first else itertools.chain([first] if first else [], reader)
-                for row in body:
-                    rows += 1
-                    if len(row) <= width:
-                        continue
-                    credit = row[index["artist_credit_name"]].casefold()
-                    if credit in wanted_artists:
-                        mbids = _mbids(row[index["artist_mbids"]])
-                        if len(mbids) == 1:
-                            artists.setdefault(credit, set()).add(mbids[0])
-                    albums = wanted_releases.get((row[index["release_name"]].casefold(), credit))
-                    if albums:
-                        mbid = row[index["release_mbid"]]
-                        try:
-                            score = int(row[index["score"]])
-                        except ValueError:
-                            score = 0
-                        for album in albums:
-                            count, best = votes.setdefault(album, {}).get(mbid, (0, score))
-                            votes[album][mbid] = (count + 1, min(best, score))
+            index = self._index()
+            if index is not None:
+                with index:
+                    artists, votes = self._ask(index, wanted_artists, wanted_releases)
+                log.debug("Asked the canonical index in %.1f s", time.monotonic() - began)
+            else:
+                artists, votes = self._read(wanted_artists, wanted_releases)
+                log.debug("Read %s in %.1f s", self.path, time.monotonic() - began)
         except (OSError, csv.Error, ValueError) as error:
             self.error = "the canonical data cannot be read: {}".format(error)
             return
@@ -413,7 +425,129 @@ class Canonical:
             album: min(found.items(), key=lambda item: (-item[1][0], item[1][1]))[0]
             for album, found in votes.items()
         }
-        log.debug("Read %d rows of %s in %.1f s", rows, self.path, time.monotonic() - began)
+
+    @staticmethod
+    def _vote(votes, albums, mbid, count, score):
+        for album in albums:
+            had, best = votes.setdefault(album, {}).get(mbid, (0, score))
+            votes[album][mbid] = (had + count, min(best, score))
+
+    def _read(self, wanted_artists, wanted_releases):
+        """The answers from one pass over the CSV."""
+        artists = {}
+        votes = {}
+        for credit, mbids, release, title, score in self._rows():
+            credit = credit.casefold()
+            if credit in wanted_artists:
+                ids = _mbids(mbids)
+                if len(ids) == 1:
+                    artists.setdefault(credit, set()).add(ids[0])
+            albums = wanted_releases.get((title.casefold(), credit))
+            if albums:
+                self._vote(votes, albums, release, 1, score)
+        return artists, votes
+
+    def _ask(self, index, wanted_artists, wanted_releases):
+        """The answers from the index."""
+        artists = {}
+        votes = {}
+        for name in wanted_artists:
+            ids = {mbid for (mbid,) in index.execute("SELECT mbid FROM artists WHERE name = ? LIMIT 2", (name,))}
+            if ids:
+                artists[name] = ids
+        for (title, credit), albums in wanted_releases.items():
+            for release, count, score in index.execute(
+                    "SELECT mbid, count, score FROM releases WHERE title = ? AND credit = ?", (title, credit)):
+                self._vote(votes, albums, release, count, score)
+        return artists, votes
+
+    def _stamp(self):
+        """What the index has to say to be of this CSV."""
+        info = os.stat(self.path)
+        return "{}:{}:{}".format(INDEX_VERSION, info.st_size, info.st_mtime_ns)
+
+    def _index(self):
+        """A connection to an index of the CSV, written first when there is
+        none or it is of another CSV; None when there can be none."""
+        if sqlite3 is None:
+            return None
+        stamp = self._stamp()
+        try:
+            index = sqlite3.connect("file:{}?mode=ro".format(urllib.parse.quote(self.index_path)), uri=True)
+            try:
+                (found,) = index.execute("SELECT value FROM meta WHERE key = 'stamp'").fetchone()
+                if found == stamp:
+                    return index
+            except (sqlite3.Error, TypeError):
+                pass
+            index.close()
+        except sqlite3.Error:
+            pass
+        try:
+            self._write_index(stamp)
+            return sqlite3.connect("file:{}?mode=ro".format(urllib.parse.quote(self.index_path)), uri=True)
+        except (OSError, sqlite3.Error) as error:
+            log.warning("The canonical data cannot be indexed (%s); reading it whole", error)
+            return None
+
+    def _write_index(self, stamp):
+        message = "Indexing the canonical data, once for this dump"
+        log.info(message)
+        print(message, flush=True)
+        began = time.monotonic()
+        partial = self.index_path + ".partial"
+        if os.path.exists(partial):
+            os.remove(partial)
+        index = sqlite3.connect(partial)
+        try:
+            index.executescript("""
+                PRAGMA journal_mode = OFF;
+                PRAGMA synchronous = OFF;
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE artists (name TEXT, mbid TEXT, PRIMARY KEY (name, mbid)) WITHOUT ROWID;
+                CREATE TABLE releases (title TEXT, credit TEXT, mbid TEXT, count INTEGER, score INTEGER,
+                                       PRIMARY KEY (title, credit, mbid)) WITHOUT ROWID;
+            """)
+            artists = []
+            releases = []
+            last_artist = last_release = None
+            rows = 0
+
+            def flush():
+                index.executemany("INSERT OR IGNORE INTO artists VALUES (?, ?)", artists)
+                index.executemany(
+                    "INSERT INTO releases VALUES (?, ?, ?, ?, ?) ON CONFLICT (title, credit, mbid) "
+                    "DO UPDATE SET count = count + excluded.count, score = min(score, excluded.score)",
+                    releases)
+                artists.clear()
+                releases.clear()
+
+            for credit, mbids, release, title, score in self._rows():
+                rows += 1
+                credit = credit.casefold()
+                ids = _mbids(mbids)
+                # the rows of a release mostly come together: count them here
+                if len(ids) == 1 and (credit, ids[0]) != last_artist:
+                    last_artist = (credit, ids[0])
+                    artists.append(last_artist)
+                key = (title.casefold(), credit, release)
+                if releases and key == last_release:
+                    entry = releases[-1]
+                    releases[-1] = (entry[0], entry[1], entry[2], entry[3] + 1, min(entry[4], score))
+                else:
+                    last_release = key
+                    releases.append(key + (1, score))
+                if len(releases) >= 50000:
+                    flush()
+            flush()
+            index.execute("INSERT INTO meta VALUES ('stamp', ?)", (stamp,))
+            index.commit()
+        finally:
+            index.close()
+        os.replace(partial, self.index_path)
+        message = "Indexed {} rows of the canonical data in {}".format(rows, duration_text(time.monotonic() - began))
+        log.info(message)
+        print(message, flush=True)
 
     def _check(self):
         if self.error:

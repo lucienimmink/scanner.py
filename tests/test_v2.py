@@ -872,6 +872,39 @@ class CanonicalData(unittest.TestCase):
                 self.assertEqual(document["albums"]["b2"]["mbid"], "va-id")
                 self.assertEqual(lookups["albums"]["b3"], {"mbid": None, "checked": 1000})
 
+    def answers(self, sources):
+        document, lookups = self.document(), {"artists": {}, "albums": {}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            lookup.run(document, lookups, sources, 1000)
+        return ({key: entry.get("mbid") for key, entry in document["artists"].items()},
+                {key: entry.get("mbid") for key, entry in document["albums"].items()})
+
+    def test_the_index_is_written_once_per_dump(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = self.dump(root)
+            csv_path = lookup.find_canonical(folder)
+            index_path = Path(csv_path).parent / lookup.INDEX_FILE
+            first = self.answers(lookup.configured("3", folder))
+            self.assertTrue(index_path.exists())
+            written = index_path.stat().st_mtime_ns
+            with patch.object(lookup.Canonical, "_rows", side_effect=AssertionError("the CSV is not read again")):
+                self.assertEqual(self.answers(lookup.configured("3", folder)), first)
+            self.assertEqual(index_path.stat().st_mtime_ns, written)
+            # a new dump: written again
+            Path(csv_path).write_text(HEADER + ROWS.replace("damnation-id", "new-id"), encoding="utf-8")
+            os.utime(csv_path, ns=(written + 10 ** 9, written + 10 ** 9))
+            self.assertEqual(self.answers(lookup.configured("3", folder))[1]["b1"], "new-id")
+
+    def test_without_an_index_the_csv_gives_the_same_answers(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = self.dump(root)
+            indexed = self.answers(lookup.configured("3", folder))
+            with patch.object(lookup, "sqlite3", None):
+                self.assertEqual(self.answers(lookup.configured("3", folder)), indexed)
+            with patch.object(lookup.Canonical, "_write_index", side_effect=OSError("disk full")):
+                (Path(lookup.find_canonical(folder)).parent / lookup.INDEX_FILE).unlink()
+                self.assertEqual(self.answers(lookup.configured("3", folder)), indexed)
+
     def test_a_miss_is_searched_again_when_the_dump_changes(self):
         with tempfile.TemporaryDirectory() as root:
             sources = lookup.configured("3", self.dump(root))
