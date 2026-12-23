@@ -629,7 +629,7 @@ class Lookups(unittest.TestCase):
             musicbrainz(fetch).artist("A")
 
     def scan_with(self, root, fetch, **options):
-        quiet(scanner_cli.scan, str(Path(root) / "music"), str(Path(root) / "out"), musicbrainz=musicbrainz(fetch), **options)
+        quiet(scanner_cli.scan, str(Path(root) / "music"), str(Path(root) / "out"), sources=musicbrainz(fetch), **options)
         return read_collection(Path(root) / "out")
 
     def library(self, root):
@@ -701,6 +701,206 @@ class Lookups(unittest.TestCase):
             document = self.scan_with(root, fetch)
             self.assertEqual(fetch.urls, [])
             self.assertEqual(next(iter(document["artists"].values()))["mbid"], "tag-id")
+
+
+def quick(cls, *args, fetch):
+    return cls("3.0.0", *args, fetch=fetch, sleep=lambda s: None, clock=lambda: 0.0)
+
+
+class Down:
+    """A source that cannot be used."""
+    name = "Down"
+
+    def __init__(self):
+        self.calls = 0
+
+    def artist(self, name, recordings=()):
+        self.calls += 1
+        raise lookup.LookupUnavailable("Down is busy")
+
+    release = artist
+
+
+class Fixed:
+    def __init__(self, name, mbid=None):
+        self.name, self.mbid, self.calls = name, mbid, 0
+
+    def artist(self, name, recordings=()):
+        self.calls += 1
+        return self.mbid
+
+    def release(self, credit, title, recordings=()):
+        self.calls += 1
+        return self.mbid
+
+
+def album_document():
+    return {
+        "artists": {"a1": {"name": "Opeth"}},
+        "albums": {"b1": {"title": "Damnation", "credit": "Opeth", "artists": ["a1"],
+                          "tracks": [{"title": "Windowpane"}, {"title": "In My Time of Need"}]}},
+    }
+
+
+class OtherSources(unittest.TestCase):
+    def test_listenbrainz_takes_only_the_names_asked_for(self):
+        fetch = FakeFetch({"recording_name=Windowpane": (200, {
+            "artist_credit_name": "Opeth", "artist_mbids": ["opeth-id"], "release_name": "Damnation (Remaster)",
+            "release_mbid": "other", "recording_name": "Windowpane"}),
+            "recording_name=In+My+Time": (200, {
+            "artist_credit_name": "Opeth", "artist_mbids": ["opeth-id"], "release_name": "Damnation",
+            "release_mbid": "damnation-id"})})
+        brainz = quick(lookup.ListenBrainz, "secret", fetch=fetch)
+        tracks = [("Opeth", "Windowpane", "Damnation"), ("Opeth", "In My Time of Need", "Damnation")]
+        self.assertEqual(brainz.release("Opeth", "Damnation", tracks), "damnation-id")
+        self.assertEqual(brainz.artist("Opeth", tracks), "opeth-id")
+        self.assertIsNone(brainz.artist("Opeth Tribute", tracks))
+        self.assertEqual(fetch.headers["Authorization"], "Token secret")
+        self.assertIn("release_name=Damnation", fetch.urls[0])
+
+    def test_listenbrainz_without_tracks_asks_nothing(self):
+        fetch = FakeFetch({})
+        self.assertIsNone(quick(lookup.ListenBrainz, "t", fetch=fetch).artist("Opeth", []))
+        self.assertEqual(fetch.urls, [])
+
+    def test_a_refused_token_leaves_listenbrainz_out_at_once(self):
+        fetch = FakeFetch({"": (401, {"code": 401, "error": "Invalid token"})})
+        with self.assertRaises(lookup.LookupUnavailable) as caught:
+            quick(lookup.ListenBrainz, "t", fetch=fetch).artist("A", [("A", "x", "y")])
+        self.assertIn("Invalid token", str(caught.exception))
+        self.assertEqual(len(fetch.urls), 1)
+
+    def test_listenbrainz_waits_for_its_window_when_none_is_left(self):
+        sleeps = []
+        now = [0.0]
+        answer = (200, {}, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-In": "7"})
+        fetch = FakeFetch({"": [answer, (200, {})]})
+        brainz = lookup.ListenBrainz("3.0.0", "t", fetch=fetch, sleep=sleeps.append, clock=lambda: now[0])
+        brainz.artist("A", [("A", "x", "y"), ("A", "z", "y")])
+        self.assertEqual(sleeps, [7.0])
+
+    def test_lastfm_takes_an_exact_name_with_an_id_and_hides_its_key(self):
+        fetch = FakeFetch({"artist.getinfo": (200, {"artist": {"name": "Opeth", "mbid": "opeth-id"}}),
+                           "album.getinfo": (200, {"album": {"name": "Damnation", "artist": "Opeth", "mbid": ""}})})
+        fm = quick(lookup.LastFm, "key123", fetch=fetch)
+        self.assertEqual(fm.artist("Opeth"), "opeth-id")
+        self.assertIsNone(fm.release("Opeth", "Damnation"))
+        self.assertIn("autocorrect=0", fetch.urls[0])
+        self.assertNotIn("key123", fm._shown(fetch.urls[0]))
+
+    def test_lastfm_retries_when_busy_and_gives_up_on_a_bad_key(self):
+        fetch = FakeFetch({"": [(200, {"error": 29, "message": "Rate limit exceeded"}),
+                                (200, {"error": 6, "message": "The artist you supplied could not be found"})]})
+        self.assertIsNone(quick(lookup.LastFm, "k", fetch=fetch).artist("A"))
+        self.assertEqual(len(fetch.urls), 2)
+        fetch = FakeFetch({"": (403, {"error": 10, "message": "Invalid API key"})})
+        with self.assertRaises(lookup.LookupUnavailable):
+            quick(lookup.LastFm, "k", fetch=fetch).artist("A")
+
+    def test_the_next_source_is_asked_when_one_finds_nothing(self):
+        first, second, third = Fixed("first"), Fixed("second", "id"), Fixed("third", "other")
+        lookups = {"artists": {}, "albums": {}}
+        document = album_document()
+        self.assertEqual(lookup.run(document, lookups, lookup.Sources([first, second, third]), 1000), 2)
+        self.assertEqual((first.calls, second.calls, third.calls), (2, 2, 0))
+        self.assertEqual(lookups["artists"]["a1"], {"mbid": "id", "checked": 1000, "source": "second"})
+
+    def test_a_source_that_fails_is_left_out_and_its_misses_are_asked_again(self):
+        down, empty = Down(), Fixed("empty")
+        lookups = {"artists": {}, "albums": {}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            found = lookup.run(album_document(), lookups, lookup.Sources([down, empty]), 1000)
+        self.assertEqual(found, 0)
+        self.assertEqual(down.calls, 1)
+        self.assertEqual(empty.calls, 2)
+        # not stored as a miss: asked again at the next scan
+        self.assertEqual(lookups, {"artists": {}, "albums": {}})
+
+    def test_the_lookup_stops_when_every_source_fails(self):
+        with self.assertRaises(lookup.LookupUnavailable), contextlib.redirect_stdout(io.StringIO()):
+            lookup.run(album_document(), {"artists": {}, "albums": {}}, lookup.Sources([Down(), Down()]), 1000)
+
+    def test_the_environment_chooses_the_web_services(self):
+        self.assertEqual(lookup.configured("3", environ={}).names, ["MusicBrainz"])
+        self.assertEqual(lookup.configured("3", environ={"LISTENBRAINZ_TOKEN": "t", "LASTFM_API_KEY": "k"}).names,
+                         ["ListenBrainz", "MusicBrainz", "Last.fm"])
+
+
+HEADER = "id,artist_credit_id,artist_mbids,artist_credit_name,release_mbid,release_name,recording_mbid,recording_name,combined_lookup,score\n"
+ROWS = (
+    '1,10,{opeth-id},Opeth,damnation-id,Damnation,r1,Windowpane,opethwindowpane,5\n'
+    '2,10,{opeth-id},Opeth,damnation-id,Damnation,r2,In My Time of Need,opethinmytimeofneed,5\n'
+    '3,10,{opeth-id},Opeth,best-of,Damnation,r3,Death Whispered a Lullaby,x,9\n'
+    '4,11,{other-a},Twin,t1,T,r4,X,x,1\n'
+    '5,12,{other-b},Twin,t2,T,r5,Y,y,1\n'
+    '6,13,"{a-id,b-id}",A & B,ab,Duo,r6,Z,z,1\n'
+    '7,14,{c-id},Singer,va-id,Hits,r7,Song,singersong,3\n'
+)
+
+
+class CanonicalData(unittest.TestCase):
+    def dump(self, root, header=True, sub="musicbrainz-canonical-dump-20261217/canonical"):
+        folder = Path(root) / "canon" / sub
+        folder.mkdir(parents=True)
+        (folder / lookup.CANONICAL_FILE).write_text((HEADER if header else "") + ROWS, encoding="utf-8")
+        return str(Path(root) / "canon")
+
+    def document(self):
+        return {
+            "artists": {"a1": {"name": "opeth"}, "a2": {"name": "Twin"}, "a3": {"name": "A & B"}},
+            "albums": {
+                "b1": {"title": "Damnation", "credit": "Opeth", "tracks": [{"title": "Windowpane"}]},
+                "b2": {"title": "Hits", "credit": "Various Artists", "compilation": True,
+                       "tracks": [{"title": "Song", "credit": "Singer"}]},
+                "b3": {"title": "Nothing", "credit": "Nobody", "tracks": []},
+            },
+        }
+
+    def test_ids_come_from_the_dump_only(self):
+        for header in (True, False):
+            with self.subTest(header=header), tempfile.TemporaryDirectory() as root:
+                sources = lookup.configured("3", self.dump(root, header), environ={"LISTENBRAINZ_TOKEN": "t"})
+                self.assertEqual(sources.names, ["canonical data"])
+                document, lookups = self.document(), {"artists": {}, "albums": {}}
+                self.assertEqual(lookup.run(document, lookups, sources, 1000), 3)
+                self.assertEqual(document["artists"]["a1"]["mbid"], "opeth-id")
+                # two artists of one name, and a credit of two artists: no match
+                self.assertNotIn("mbid", document["artists"]["a2"])
+                self.assertNotIn("mbid", document["artists"]["a3"])
+                # the release most recordings name
+                self.assertEqual(document["albums"]["b1"]["mbid"], "damnation-id")
+                self.assertEqual(document["albums"]["b2"]["mbid"], "va-id")
+                self.assertEqual(lookups["albums"]["b3"], {"mbid": None, "checked": 1000})
+
+    def test_a_miss_is_searched_again_when_the_dump_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            sources = lookup.configured("3", self.dump(root))
+            stamp = sources.refreshed
+            lookups = {"artists": {"a2": {"mbid": None, "checked": stamp + 1}}, "albums": {}}
+            todo = lookup.candidates(self.document(), lookups, stamp + 2, sources.refreshed)
+            self.assertNotIn("a2", [key for _kind, key, _entry in todo])
+            lookups["artists"]["a2"]["checked"] = stamp - 1
+            todo = lookup.candidates(self.document(), lookups, stamp + 2, sources.refreshed)
+            self.assertIn("a2", [key for _kind, key, _entry in todo])
+
+    def test_without_a_dump_the_web_services_are_used(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(lookup.configured("3", str(Path(root) / "missing"), environ={}).names, ["MusicBrainz"])
+            self.assertEqual(lookup.configured("3", root, environ={}).names, ["MusicBrainz"])
+
+    def test_a_scan_finds_the_dump_in_the_secure_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            music = Path(root) / "music" / "Damnation"
+            music.mkdir(parents=True)
+            write_flac(music / "01.flac", 10, {"title": "Windowpane", "artist": "Opeth", "album": "Damnation", "tracknumber": "1"})
+            folder = Path(root) / "out" / "secure" / "musicbrainz-canonical"
+            folder.mkdir(parents=True)
+            (folder / lookup.CANONICAL_FILE).write_text(HEADER + ROWS, encoding="utf-8")
+            with patch.object(lookup, "_fetch", side_effect=AssertionError("no request goes out")):
+                quiet(scanner_cli.scan, str(Path(root) / "music"), str(Path(root) / "out"))
+            document = read_collection(Path(root) / "out")
+            self.assertEqual(next(iter(document["albums"].values()))["mbid"], "damnation-id")
+            self.assertEqual(next(iter(document["artists"].values()))["mbid"], "opeth-id")
 
 
 if __name__ == "__main__":

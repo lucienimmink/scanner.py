@@ -32,6 +32,8 @@ import scanner.lookup as lookup
 import scanner.state as state_store
 
 OUTPUT_FILE = "node-music.v2.json"
+# where the MetaBrainz canonical data dump is looked for, in destpath
+DEFAULT_CANONICAL = ("secure", "musicbrainz-canonical")
 # step by step messages; shown with --debug
 log = logging.getLogger("scanner")
 # while parsing, the state is saved at least this often, in seconds, so a
@@ -402,14 +404,16 @@ def print_summary(document, state, duplicates):
         print("Tracks that share an ID with another track: {}".format(duplicates))
 
 
-def run_lookup(destpath, state, document, musicbrainz, progress, logger):
+def run_lookup(destpath, state, document, sources, progress, logger):
     """Looks up the missing MusicBrainz IDs and writes the collection again
     when it found any. A failure stops the lookup, never the scan."""
+    if not isinstance(sources, lookup.Sources):
+        sources = lookup.Sources([sources])
     now = int(time.time() * 1000)
-    todo = len(lookup.candidates(document, state["lookups"], now))
+    todo = len(lookup.candidates(document, state["lookups"], now, sources.refreshed))
     if not todo:
         return document
-    print("Looking up {} MusicBrainz IDs".format(todo))
+    print("Looking up {} MusicBrainz IDs with {}".format(todo, ", ".join(sources.names)))
     progress.phase()
     progress.update(0, todo, "lookup:")
 
@@ -419,10 +423,10 @@ def run_lookup(destpath, state, document, musicbrainz, progress, logger):
     found = 0
     began = time.monotonic()
     try:
-        found = lookup.run(document, state["lookups"], musicbrainz, now, report_progress)
+        found = lookup.run(document, state["lookups"], sources, now, report_progress)
     except lookup.LookupUnavailable as error:
-        print("MusicBrainz lookup stopped, trying again at the next scan: {}".format(error), file=sys.stderr)
-        logger.warning("MusicBrainz lookup stopped: %s", error)
+        print("MusicBrainz ID lookup stopped, trying again at the next scan: {}".format(error), file=sys.stderr)
+        logger.warning("MusicBrainz ID lookup stopped: %s", error)
     log.debug("Lookup took %.1f s", time.monotonic() - began)
     save_state(destpath, state)
     document, _duplicates = write_collection(destpath, state, document["generated"])
@@ -431,14 +435,18 @@ def run_lookup(destpath, state, document, musicbrainz, progress, logger):
 
 
 def scan(rootpath, destpath, show_info=False, logger=None, only=None, full=False,
-         fast=False, lookups=True, lookup_only=False, musicbrainz=None):
+         fast=False, lookups=True, lookup_only=False, sources=None, canonical=None):
     """Scans rootpath; with `only`, just those folders in it, keeping the
-    rest of the last scan. Returns the collection as written."""
+    rest of the last scan. IDs are looked up in the canonical data in the
+    folder canonical (by default secure/musicbrainz-canonical in destpath),
+    else with the web services. Returns the collection as written."""
     logger = logger or logging.getLogger(__name__)
     os.makedirs(destpath, exist_ok=True)
     rootpath = os.path.abspath(rootpath)
     report = lambda path, error: report_error(path, error, logger)
-    musicbrainz = musicbrainz or lookup.MusicBrainz(version())
+    if sources is None:
+        canonical = canonical or os.path.join(destpath, *DEFAULT_CANONICAL)
+        sources = lookup.configured(version(), canonical)
 
     log.debug(
         "Scanning '%s' into '%s' (only=%s, full=%s, fast=%s, lookups=%s, lookup_only=%s)",
@@ -464,7 +472,7 @@ def scan(rootpath, destpath, show_info=False, logger=None, only=None, full=False
                 if previous is None:
                     raise ValueError("there is no earlier scan to look up IDs for")
                 document, duplicates = write_collection(destpath, state, int(time.time() * 1000))
-                document = run_lookup(destpath, state, document, musicbrainz, progress, logger)
+                document = run_lookup(destpath, state, document, sources, progress, logger)
                 progress.write("100")
                 print_summary(document, state, duplicates)
                 return document
@@ -517,7 +525,7 @@ def scan(rootpath, destpath, show_info=False, logger=None, only=None, full=False
             save_state(destpath, state)
             print("Done scanning, time taken: {0}".format(Time.ums(time.time() - start, False)))
             if lookups:
-                document = run_lookup(destpath, state, document, musicbrainz, progress, logger)
+                document = run_lookup(destpath, state, document, sources, progress, logger)
                 progress.write("100")
             print_summary(document, state, duplicates)
             return document
@@ -620,6 +628,14 @@ def main(argv=None):
         help="do not scan; only look up missing MusicBrainz IDs for the last scan",
     )
     parser.add_argument(
+        "--canonical",
+        metavar="folder",
+        help=(
+            "folder with the MetaBrainz canonical data dump to look up IDs in, "
+            "without network (default: secure/musicbrainz-canonical in the destination)"
+        ),
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="log every step to stdout: folders, files, lookups and timings",
@@ -643,6 +659,7 @@ def main(argv=None):
             fast=args.fast,
             lookups=not args.no_lookup,
             lookup_only=args.lookup_only,
+            canonical=args.canonical,
         )
     except state_store.LockError as error:
         print("Error: {}".format(error), file=sys.stderr)

@@ -43,10 +43,11 @@ node-mp3stream that reads that file needs its next major version.
 | `--only <folder>` | Scan only this folder, relative to the scanned directory, and keep the rest of the last scan; give it once per folder. A folder that no longer exists loses its tracks. Without an earlier scan it scans everything. |
 | `--full` | Parse every file again. When each album was first seen and the MusicBrainz IDs found by lookup are kept. |
 | `--fast` | Check folder times instead of each file. Faster over a network share, but misses tags edited in place: editing tags changes a file's time, not its folder's. |
-| `--no-lookup` | Make no network requests |
+| `--no-lookup` | Look up no MusicBrainz IDs, so make no network requests |
 | `--lookup-only` | Do not scan: only look up missing MusicBrainz IDs for the last scan |
+| `--canonical <folder>` | Look up IDs in the MetaBrainz canonical data in this folder, without network. Default: `secure/musicbrainz-canonical` in the destination |
 | `--stdout True` | Print progress |
-| `--debug` | Log every step to stdout, with times: why each folder is parsed, each file and how long it took, each MusicBrainz request and answer, and how long writing took. These lines never go to `scanner.log`, which keeps only errors and warnings. |
+| `--debug` | Log every step to stdout, with times: why each folder is parsed, each file and how long it took, each lookup request and answer, and how long writing took. These lines never go to `scanner.log`, which keeps only errors and warnings. |
 
 ```sh
 python scanner.py /music --destpath /data --only "Opeth/Deliverance"
@@ -73,16 +74,44 @@ after 24 hours.
 ## MusicBrainz IDs
 
 The IDs of artists and albums come from the tags (as MusicBrainz Picard
-writes them). For an artist or album without one, the scanner searches
-MusicBrainz by name after the scan: the artist name, or the album title with
-its album artist. Only an exact match counts, as a guess can name the wrong
-artist. It sends one request a second, as MusicBrainz asks. Each answer is
-kept in the state file: a found ID is not searched again, and a name that was
-not found is searched again after 30 days. When MusicBrainz is busy (HTTP
-503, which it also sends to everyone while it sheds search load), the
-scanner waits longer between tries and between requests; after about two
-minutes without an answer, or without network, the lookup stops until the
-next scan. The collection is written either way.
+writes them). For an artist or album without one, the scanner looks it up by name after
+the scan: the artist name, or the album title with its album artist. Only an
+exact match counts, as a guess can name the wrong artist.
+
+With the [MetaBrainz canonical data](https://musicbrainz.org/doc/Canonical_MusicBrainz_data)
+in the canonical folder (`secure/musicbrainz-canonical` in the destination,
+or `--canonical`), the IDs come from that file only, and no request goes
+out. Download a dump from
+[data.metabrainz.org](https://data.metabrainz.org/pub/musicbrainz/canonical_data/)
+and extract it there (`tar --zstd -xf musicbrainz-canonical-dump-….tar.zst`):
+the scanner finds `canonical_musicbrainz_data.csv` in the folder or below
+it, the newest when there are several. It reads the file once per lookup,
+which takes about a second per million rows. An artist name must belong to
+one artist only; an album takes the release that most of its recordings
+name, and a compilation is matched by the artists of its tracks. A name
+that was not found is looked up again once the file is newer.
+
+Without the canonical data, the IDs come from web services, asked in turn
+until one finds the ID:
+
+| Service | Used | Matches |
+| --- | --- | --- |
+| [ListenBrainz](https://listenbrainz.org/) MBID mapper | with `LISTENBRAINZ_TOKEN`, a user token from [your settings](https://listenbrainz.org/settings/) | A track of the artist or album, with its album: the artist credit and album title it answers must be the ones asked for. It keeps answering while MusicBrainz sheds search load. |
+| MusicBrainz search | always | The artist name, or the album title with its artist credit |
+| [Last.fm](https://www.last.fm/api) | with `LASTFM_API_KEY` | The artist name, or the album title with its artist. Its IDs are at times out of date, so it comes last. |
+
+Each sends one request a second (Last.fm two). When one is busy (HTTP 429
+or 5xx; MusicBrainz also answers 503 to everyone while it sheds search
+load), the scanner waits longer between tries and between requests. After
+about two minutes without an answer, without network, or when it refuses the
+token or key, that service is left out until the next scan, and the others
+go on; the lookup stops when none is left. The collection is written either
+way.
+
+Each answer is kept in the state file, with the source of a found ID: a
+found ID is not looked up again, and a name that was not found is looked up
+again after 30 days. A name is only kept as not found when every source
+answered: one left out is asked again at the next scan.
 
 ## Output format
 
