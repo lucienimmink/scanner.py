@@ -838,6 +838,11 @@ ROWS = (
 )
 
 
+def canonical_sources(folder, **environ):
+    """The sources for a canonical folder, with web services that find nothing."""
+    return lookup.configured("3", folder, environ=environ, fetch=FakeFetch({}), sleep=lambda s: None)
+
+
 class CanonicalData(unittest.TestCase):
     def dump(self, root, header=True, sub="musicbrainz-canonical-dump-20261217/canonical"):
         folder = Path(root) / "canon" / sub
@@ -856,11 +861,11 @@ class CanonicalData(unittest.TestCase):
             },
         }
 
-    def test_ids_come_from_the_dump_only(self):
+    def test_ids_come_from_the_dump(self):
         for header in (True, False):
             with self.subTest(header=header), tempfile.TemporaryDirectory() as root:
-                sources = lookup.configured("3", self.dump(root, header), environ={"LISTENBRAINZ_TOKEN": "t"})
-                self.assertEqual(sources.names, ["canonical data"])
+                sources = canonical_sources(self.dump(root, header), LISTENBRAINZ_TOKEN="t")
+                self.assertEqual(sources.names, ["canonical data", "ListenBrainz", "MusicBrainz"])
                 document, lookups = self.document(), {"artists": {}, "albums": {}}
                 self.assertEqual(lookup.run(document, lookups, sources, 1000), 3)
                 self.assertEqual(document["artists"]["a1"]["mbid"], "opeth-id")
@@ -884,30 +889,30 @@ class CanonicalData(unittest.TestCase):
             folder = self.dump(root)
             csv_path = lookup.find_canonical(folder)
             index_path = Path(csv_path).parent / lookup.INDEX_FILE
-            first = self.answers(lookup.configured("3", folder))
+            first = self.answers(canonical_sources(folder))
             self.assertTrue(index_path.exists())
             written = index_path.stat().st_mtime_ns
             with patch.object(lookup.Canonical, "_rows", side_effect=AssertionError("the CSV is not read again")):
-                self.assertEqual(self.answers(lookup.configured("3", folder)), first)
+                self.assertEqual(self.answers(canonical_sources(folder)), first)
             self.assertEqual(index_path.stat().st_mtime_ns, written)
             # a new dump: written again
             Path(csv_path).write_text(HEADER + ROWS.replace("damnation-id", "new-id"), encoding="utf-8")
             os.utime(csv_path, ns=(written + 10 ** 9, written + 10 ** 9))
-            self.assertEqual(self.answers(lookup.configured("3", folder))[1]["b1"], "new-id")
+            self.assertEqual(self.answers(canonical_sources(folder))[1]["b1"], "new-id")
 
     def test_without_an_index_the_csv_gives_the_same_answers(self):
         with tempfile.TemporaryDirectory() as root:
             folder = self.dump(root)
-            indexed = self.answers(lookup.configured("3", folder))
+            indexed = self.answers(canonical_sources(folder))
             with patch.object(lookup, "sqlite3", None):
-                self.assertEqual(self.answers(lookup.configured("3", folder)), indexed)
+                self.assertEqual(self.answers(canonical_sources(folder)), indexed)
             with patch.object(lookup.Canonical, "_write_index", side_effect=OSError("disk full")):
                 (Path(lookup.find_canonical(folder)).parent / lookup.INDEX_FILE).unlink()
-                self.assertEqual(self.answers(lookup.configured("3", folder)), indexed)
+                self.assertEqual(self.answers(canonical_sources(folder)), indexed)
 
     def test_a_miss_is_searched_again_when_the_dump_changes(self):
         with tempfile.TemporaryDirectory() as root:
-            sources = lookup.configured("3", self.dump(root))
+            sources = canonical_sources(self.dump(root))
             stamp = sources.refreshed
             lookups = {"artists": {"a2": {"mbid": None, "checked": stamp + 1}}, "albums": {}}
             todo = lookup.candidates(self.document(), lookups, stamp + 2, sources.refreshed)
@@ -915,6 +920,18 @@ class CanonicalData(unittest.TestCase):
             lookups["artists"]["a2"]["checked"] = stamp - 1
             todo = lookup.candidates(self.document(), lookups, stamp + 2, sources.refreshed)
             self.assertIn("a2", [key for _kind, key, _entry in todo])
+
+    def test_what_the_dump_has_not_goes_to_the_web_services(self):
+        with tempfile.TemporaryDirectory() as root:
+            fetch = FakeFetch({"artist%3A%22Twin": (200, {"artists": [{"name": "Twin", "id": "twin-id"}]})})
+            sources = lookup.configured("3", self.dump(root), environ={}, fetch=fetch, sleep=lambda s: None)
+            document, lookups = self.document(), {"artists": {}, "albums": {}}
+            lookup.run(document, lookups, sources, 1000)
+            self.assertEqual(document["artists"]["a2"]["mbid"], "twin-id")
+            self.assertEqual(lookups["artists"]["a2"]["source"], "MusicBrainz")
+            self.assertEqual(lookups["artists"]["a1"]["source"], "canonical data")
+            # only what the dump has not: Twin, A & B and the album Nothing
+            self.assertEqual(len(fetch.urls), 3)
 
     def test_without_a_dump_the_web_services_are_used(self):
         with tempfile.TemporaryDirectory() as root:
@@ -929,11 +946,109 @@ class CanonicalData(unittest.TestCase):
             folder = Path(root) / "out" / "secure" / "musicbrainz-canonical"
             folder.mkdir(parents=True)
             (folder / lookup.CANONICAL_FILE).write_text(HEADER + ROWS, encoding="utf-8")
-            with patch.object(lookup, "_fetch", side_effect=AssertionError("no request goes out")):
+            # what the dump has, no request goes out for
+            with patch.object(lookup.Source, "_get", side_effect=AssertionError("no request goes out")):
                 quiet(scanner_cli.scan, str(Path(root) / "music"), str(Path(root) / "out"))
             document = read_collection(Path(root) / "out")
             self.assertEqual(next(iter(document["albums"].values()))["mbid"], "damnation-id")
             self.assertEqual(next(iter(document["artists"].values()))["mbid"], "opeth-id")
+
+
+class LookupStatus(unittest.TestCase):
+    def test_the_lookup_tells_what_it_does(self):
+        seen = []
+        status = lookup.Status(lambda status, force: seen.append((force, status.as_dict())))
+        down, found = Down(), Fixed("Found", "id")
+        with contextlib.redirect_stdout(io.StringIO()):
+            lookup.run(album_document(), {"artists": {}, "albums": {}}, lookup.Sources([down, found]), 1000, status=status)
+        self.assertEqual(seen[0], (True, {"step": "searching", "done": 0, "total": 2, "found": 0}))
+        self.assertIn({"step": "searching", "done": 0, "total": 2, "found": 0, "current": "Opeth"},
+                      [shown for _force, shown in seen])
+        # a source left out is told at once
+        self.assertIn((True, {"step": "searching", "done": 0, "total": 2, "found": 0, "source": "Down",
+                              "current": "Opeth", "unavailable": ["Down"]}), seen)
+        self.assertIn({"step": "searching", "done": 1, "total": 2, "found": 1, "source": "Found",
+                       "current": "Opeth", "unavailable": ["Down"]}, [shown for _force, shown in seen])
+        self.assertEqual(seen[-1], (True, {"step": "searching", "done": 2, "total": 2, "found": 2, "source": "Found",
+                                           "unavailable": ["Down"]}))
+        self.assertIn("Opeth \u2013 Damnation", [shown.get("current") for _force, shown in seen])
+
+    def test_indexing_tells_how_much_is_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "canon"
+            folder.mkdir()
+            (folder / lookup.CANONICAL_FILE).write_text(HEADER + ROWS * 200, encoding="utf-8")
+            steps = []
+            status = lookup.Status(lambda status, force: steps.append((status.step, status.part)))
+            document = album_document()
+            lookup.run(document, {"artists": {}, "albums": {}}, canonical_sources(str(folder)), 1000, status=status)
+            indexing = [part for step, part in steps if step == "indexing"]
+            self.assertEqual(indexing[0], 0.0)
+            self.assertEqual(indexing[-1], 1.0)
+            self.assertEqual(indexing, sorted(indexing))
+            self.assertEqual(steps[-1], ("searching", 1.0))
+            with patch.object(lookup, "sqlite3", None):
+                steps.clear()
+                lookup.run(album_document(), {"artists": {}, "albums": {}}, canonical_sources(str(folder)), 1000,
+                           status=lookup.Status(lambda status, force: steps.append((status.step, status.part))))
+            self.assertIn(("reading", 1.0), steps)
+
+
+class LookupProgressFile(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.root.cleanup)
+        self.now = [0.0]
+        self.progress = io.StringIO()
+        self.writer = scanner_cli.LookupProgress(self.root.name, scanner_cli.Progress(self.progress), clock=lambda: self.now[0])
+        self.status = lookup.Status(self.writer)
+
+    def shown(self):
+        return json.loads(Path(self.writer.path).read_text(encoding="utf-8"))
+
+    def test_written_at_most_once_a_second_and_at_once_for_a_new_step(self):
+        self.status.update(step="indexing", part=0.25, source="canonical data")
+        self.assertEqual(self.shown()["step"], "indexing")
+        self.assertEqual(self.progress.getvalue(), "lookup:25")
+        self.status.update(step="searching", part=0.0, total=10)
+        self.assertEqual(self.shown()["step"], "searching")
+        # a new step counts from 0 again
+        self.assertEqual(self.progress.getvalue(), "lookup:0")
+        self.now[0] = 0.5
+        self.status.update(done=3, found=1)
+        self.assertEqual(self.shown()["done"], 0)
+        self.assertEqual(self.progress.getvalue(), "lookup:30")
+        self.now[0] = 1.5
+        self.status.update(done=4, found=1)
+        self.assertEqual(self.shown(), {"step": "searching", "done": 4, "total": 10, "found": 1, "source": "canonical data"})
+        self.status.update(force=True, unavailable=["MusicBrainz"])
+        self.assertEqual(self.shown()["unavailable"], ["MusicBrainz"])
+        self.writer.remove()
+        self.assertFalse(Path(self.writer.path).exists())
+
+    def test_a_scan_removes_it_when_the_lookup_ends(self):
+        root = Path(self.root.name)
+        music = root / "music" / "Damnation"
+        music.mkdir(parents=True)
+        write_flac(music / "01.flac", 10, {"title": "Windowpane", "artist": "Opeth", "album": "Damnation", "tracknumber": "1"})
+        out = root / "out"
+        out.mkdir()
+        (out / scanner_cli.LookupProgress.FILE).write_text("{}", encoding="utf-8")
+        written = []
+        real = scanner_cli.LookupProgress.__call__
+
+        def spy(writer, status, force=False):
+            real(writer, status, force)
+            if Path(writer.path).exists():
+                written.append(json.loads(Path(writer.path).read_text(encoding="utf-8")))
+
+        fetch = FakeFetch({"artist%3A%22Opeth": (200, {"artists": [{"name": "Opeth", "id": "opeth-id"}]})})
+        with patch.object(scanner_cli.LookupProgress, "__call__", spy):
+            quiet(scanner_cli.scan, str(root / "music"), str(out), sources=musicbrainz(fetch))
+        self.assertEqual(written[-1]["found"], 1)
+        self.assertEqual(written[-1]["source"], "MusicBrainz")
+        self.assertFalse((out / scanner_cli.LookupProgress.FILE).exists())
+        self.assertEqual((out / "progress.txt").read_text(), "100")
 
 
 if __name__ == "__main__":

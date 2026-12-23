@@ -2,11 +2,11 @@
 """Finds the MusicBrainz IDs of artists and albums whose tags have none, by
 name. Only an exact match counts: a guess can name the wrong artist.
 
-With the MetaBrainz canonical data dump (canonical_musicbrainz_data.csv)
-in the canonical folder, the IDs come from that file only, read once per
-lookup, and no request goes out. Without it they come from up to three web
-services, asked in turn until one finds the ID:
+The IDs come from up to four sources, asked in turn until one finds the ID:
 
+- the MetaBrainz canonical data dump (canonical_musicbrainz_data.csv), when
+  it is in the canonical folder: on disk, so no request goes out for what
+  it has.
 - ListenBrainz's MBID mapper, with a user token (LISTENBRAINZ_TOKEN). It
   matches a track (artist, title and album), so it runs on its own servers
   and keeps answering while MusicBrainz sheds search load.
@@ -14,7 +14,7 @@ services, asked in turn until one finds the ID:
 - Last.fm, with an API key (LASTFM_API_KEY). Its IDs are at times out of
   date, so it comes last.
 
-Each source sends one request a second (Last.fm two), counted from the
+Each web service sends one request a second (Last.fm two), counted from the
 previous answer, with a User-Agent naming the program. When a source is busy
 (429, 5xx; MusicBrainz also answers 503 when it sheds search load for
 everyone, with a Retry-After of a second that is too short then), retries
@@ -367,12 +367,26 @@ class Canonical:
         """When the dump was put in place, in ms."""
         return int(os.path.getmtime(self.path) * 1000)
 
-    def _rows(self):
+    def _rows(self, report=None):
         """(artist credit, its artist MBIDs, release MBID, release name,
-        score) of each row of the CSV."""
+        score) of each row of the CSV; report, when given, is told how much
+        of the file is read, from 0 to 1, every 0.1 %."""
         csv.field_size_limit(1 << 24)
-        with open(self.path, newline="", encoding="utf-8", errors="replace") as source:
-            reader = csv.reader(source)
+        with open(self.path, "rb") as source:
+            size = os.fstat(source.fileno()).st_size or 1
+
+            def lines():
+                read = 0
+                step = max(1, size // 1000)
+                next_report = 0
+                for line in source:
+                    read += len(line)
+                    if report and read >= next_report:
+                        report(read / size)
+                        next_report = read + step
+                    yield line.decode("utf-8", "replace")
+
+            reader = csv.reader(lines())
             first = next(reader, None)
             columns = first if first and "artist_credit_name" in first else list(CANONICAL_COLUMNS)
             at = [columns.index(name) for name in
@@ -388,9 +402,11 @@ class Canonical:
                     score = 0
                 yield row[at[0]], row[at[1]], row[at[2]], row[at[3]], score
 
-    def prepare(self, todo):
+    def prepare(self, todo, status=None):
         """Finds the artists and albums in todo, (kind, key, entry) as
-        candidates() gives them, in the index or else in the CSV."""
+        candidates() gives them, in the index or else in the CSV. status,
+        when given, is told how far indexing or reading the CSV is."""
+        self.status = status or Status()
         wanted_artists = set()
         # (release title, artist credit) -> the albums with that title and credit
         wanted_releases = {}
@@ -436,7 +452,8 @@ class Canonical:
         """The answers from one pass over the CSV."""
         artists = {}
         votes = {}
-        for credit, mbids, release, title, score in self._rows():
+        self.status.update(force=True, step="reading", part=0.0, source=self.name)
+        for credit, mbids, release, title, score in self._rows(lambda part: self.status.update(part=part)):
             credit = credit.casefold()
             if credit in wanted_artists:
                 ids = _mbids(mbids)
@@ -522,7 +539,8 @@ class Canonical:
                 artists.clear()
                 releases.clear()
 
-            for credit, mbids, release, title, score in self._rows():
+            self.status.update(force=True, step="indexing", part=0.0, source=self.name)
+            for credit, mbids, release, title, score in self._rows(lambda part: self.status.update(part=part)):
                 rows += 1
                 credit = credit.casefold()
                 ids = _mbids(mbids)
@@ -562,12 +580,49 @@ class Canonical:
         return self.releases.get(key)
 
 
+class Status:
+    """What the lookup does, for a caller to show. Each change goes to the
+    listener, with force when it should be shown at once.
+
+    step is indexing (writing the index of the canonical data), reading
+    (reading the canonical data whole) or searching (asking the sources
+    about each artist and album); part is how much of the step is done,
+    from 0 to 1."""
+
+    def __init__(self, listener=None):
+        self.listener = listener or (lambda status, force: None)
+        self.step = "searching"
+        self.part = 0.0
+        self.source = None
+        self.done = 0
+        self.total = 0
+        self.found = 0
+        self.current = None
+        self.unavailable = []
+
+    def update(self, force=False, **changes):
+        for name, value in changes.items():
+            setattr(self, name, value)
+        self.listener(self, force)
+
+    def as_dict(self):
+        shown = {"step": self.step, "done": self.done, "total": self.total, "found": self.found}
+        if self.source:
+            shown["source"] = self.source
+        if self.current:
+            shown["current"] = self.current
+        if self.unavailable:
+            shown["unavailable"] = list(self.unavailable)
+        return shown
+
+
 class Sources:
     """Sources asked in turn. One that fails is left out from then on."""
 
     def __init__(self, sources):
         self.sources = list(sources)
         self.down = set()
+        self.status = Status()
 
     @property
     def names(self):
@@ -582,7 +637,7 @@ class Sources:
     def prepare(self, todo):
         for source in self.sources:
             if hasattr(source, "prepare"):
-                source.prepare(todo)
+                source.prepare(todo, self.status)
 
     def find(self, kind, entry, recordings, key=None):
         """(mbid, source name, whether every source answered). Raises
@@ -592,6 +647,8 @@ class Sources:
             if source in self.down:
                 complete = False
                 continue
+            if source.name != self.status.source:
+                self.status.update(source=source.name)
             try:
                 if isinstance(source, Canonical):
                     mbid = (source.artist(entry["name"], key=key) if kind == "artists"
@@ -603,6 +660,7 @@ class Sources:
             except LookupUnavailable as error:
                 self.down.add(source)
                 complete = False
+                self.status.update(force=True, unavailable=[s.name for s in self.sources if s in self.down])
                 if len(self.down) == len(self.sources):
                     raise
                 message = "{}; looking up without it until the next scan".format(error)
@@ -617,14 +675,13 @@ class Sources:
 
 
 def configured(version, canonical=None, environ=None, **options):
-    """The canonical data dump alone when the folder canonical holds one;
-    else the web services the environment allows: ListenBrainz with
-    LISTENBRAINZ_TOKEN, MusicBrainz, then Last.fm with LASTFM_API_KEY."""
+    """The sources, in the order they are asked: the canonical data dump
+    when the folder canonical holds one, then the web services the
+    environment allows: ListenBrainz with LISTENBRAINZ_TOKEN, MusicBrainz,
+    then Last.fm with LASTFM_API_KEY. options go to the web services."""
     path = find_canonical(canonical)
-    if path:
-        return Sources([Canonical(path)])
+    sources = [Canonical(path)] if path else []
     environ = os.environ if environ is None else environ
-    sources = []
     token = (environ.get("LISTENBRAINZ_TOKEN") or "").strip()
     if token:
         sources.append(ListenBrainz(version, token, **options))
@@ -677,25 +734,33 @@ def recordings_by_artist(document):
     return found
 
 
-def run(document, lookups, sources, now, progress=lambda done, total: None):
+def run(document, lookups, sources, now, progress=lambda done, total: None, status=None):
     """Searches for what has no ID, storing each answer in lookups and in
     the document as it comes. A miss is stored only when every source
     answered, so a source that was left out is asked again at the next scan.
-    Returns the number found; raises LookupUnavailable when no source can
-    be used, keeping what was found until then."""
+    status, when given, is told what the lookup does as it goes. Returns the
+    number found; raises LookupUnavailable when no source can be used,
+    keeping what was found until then."""
     if not isinstance(sources, Sources):
         sources = Sources([sources])
+    if status is not None:
+        sources.status = status
+    status = sources.status
     todo = candidates(document, lookups, now, sources.refreshed)
     if todo:
         sources.prepare(todo)
     by_artist = recordings_by_artist(document) if todo else {}
     found = 0
     began = time.monotonic()
+    status.update(force=True, step="searching", part=0.0, done=0, total=len(todo), found=0)
     for done, (kind, key, entry) in enumerate(todo, start=1):
         if kind == "artists":
             recordings = by_artist.get(entry["name"].casefold(), [])
+            current = entry["name"]
         else:
             recordings = _tracks(entry)
+            current = "{} \u2013 {}".format(entry["credit"], entry["title"])
+        status.update(current=current)
         mbid, source, complete = sources.find(kind, entry, recordings, key)
         if mbid:
             lookups[kind][key] = {"mbid": mbid, "checked": now, "source": source}
@@ -704,13 +769,14 @@ def run(document, lookups, sources, now, progress=lambda done, total: None):
         log.debug(
             "%s %d of %d, %s: %s; about %s left",
             "Artist" if kind == "artists" else "Album",
-            done, len(todo),
-            entry["name"] if kind == "artists" else "{} - {}".format(entry["credit"], entry["title"]),
+            done, len(todo), current,
             "{} (from {})".format(mbid, source) if mbid else ("not found" if complete else "not found yet"),
             time_left(time.monotonic() - began, done, len(todo)),
         )
         if mbid:
             entry["mbid"] = mbid
             found += 1
+        status.update(done=done, found=found, part=done / len(todo))
         progress(done, len(todo))
+    status.update(force=True, current=None)
     return found

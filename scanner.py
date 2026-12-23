@@ -228,6 +228,60 @@ class Progress:
             self.write(prefix + "{:.2f}".format(math.floor(percent * 100) / 100))
 
 
+class LookupProgress:
+    """While the lookup runs: progress.txt, as lookup:<percent> of its
+    current step, and lookup-progress.json, what it does (the step, the
+    source asked, how many artists and albums are done and found, the one
+    asked about now and the sources left out). The JSON is written at most
+    once every INTERVAL seconds, at once when the step or the sources
+    change, and only when it changes; it is removed when the lookup ends."""
+
+    FILE = "lookup-progress.json"
+    INTERVAL = 1.0
+
+    def __init__(self, destpath, progress, clock=time.monotonic):
+        self.path = os.path.join(destpath, self.FILE)
+        self.progress = progress
+        self.clock = clock
+        self.step = None
+        self.text = None
+        self.written = None
+
+    def __call__(self, status, force=False):
+        if status.step != self.step:
+            # each step counts from 0 again
+            self.step = status.step
+            self.progress.phase()
+            force = True
+        if status.step == "searching":
+            self.progress.update(status.done, status.total, "lookup:")
+        else:
+            self.progress.update(round(status.part * 10000), 10000, "lookup:")
+        now = self.clock()
+        if not force and self.written is not None and now - self.written < self.INTERVAL:
+            return
+        text = json.dumps(status.as_dict(), ensure_ascii=False)
+        if text == self.text:
+            return
+        partial = self.path + ".partial"
+        try:
+            with open(partial, "w", encoding="utf-8") as output:
+                output.write(text)
+            os.replace(partial, self.path)
+        except OSError as error:
+            log.debug("Cannot write %s: %s", self.path, error)
+            return
+        self.text = text
+        self.written = now
+
+    def remove(self):
+        for path in (self.path, self.path + ".partial"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 def update_info(progress, scanned, countfiles, start, show_info):
     progress.update(scanned, countfiles)
     percent = int(scanned / countfiles * 100) if countfiles else 100
@@ -414,19 +468,18 @@ def run_lookup(destpath, state, document, sources, progress, logger):
     if not todo:
         return document
     print("Looking up {} MusicBrainz IDs with {}".format(todo, ", ".join(sources.names)))
-    progress.phase()
-    progress.update(0, todo, "lookup:")
-
-    def report_progress(done, total):
-        progress.update(done, total, "lookup:")
+    writer = LookupProgress(destpath, progress)
+    status = lookup.Status(writer)
 
     found = 0
     began = time.monotonic()
     try:
-        found = lookup.run(document, state["lookups"], sources, now, report_progress)
+        found = lookup.run(document, state["lookups"], sources, now, status=status)
     except lookup.LookupUnavailable as error:
         print("MusicBrainz ID lookup stopped, trying again at the next scan: {}".format(error), file=sys.stderr)
         logger.warning("MusicBrainz ID lookup stopped: %s", error)
+    finally:
+        writer.remove()
     log.debug("Lookup took %.1f s", time.monotonic() - began)
     save_state(destpath, state)
     document, _duplicates = write_collection(destpath, state, document["generated"])
@@ -466,6 +519,8 @@ def scan(rootpath, destpath, show_info=False, logger=None, only=None, full=False
                 "Earlier scan: %d folders%s", len(previous["folders"]),
                 ", not yet completed: resuming the first scan" if initial else "",
             )
+        # left by a scanner that was stopped
+        LookupProgress(destpath, None).remove()
         with open(os.path.join(destpath, "progress.txt"), "w", encoding="utf-8") as progress_file:
             progress = Progress(progress_file)
             if lookup_only:
@@ -654,6 +709,7 @@ def main(argv=None):
         parser.error("scanpath is not a directory: {}".format(args.scanpath))
     destpath = os.path.abspath(args.destpath or args.scanpath)
     configure_logging(args.debug)
+    print("scanner.py {}".format(version()))
     try:
         scan(
             rootpath,

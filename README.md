@@ -80,8 +80,8 @@ exact match counts, as a guess can name the wrong artist.
 
 With the [MetaBrainz canonical data](https://musicbrainz.org/doc/Canonical_MusicBrainz_data)
 in the canonical folder (`secure/musicbrainz-canonical` in the destination,
-or `--canonical`), the IDs come from that file only, and no request goes
-out. Download a dump from
+or `--canonical`), the scanner looks there first, on disk: no request goes
+out for what it has. Download a dump from
 [data.metabrainz.org](https://data.metabrainz.org/pub/musicbrainz/canonical_data/)
 and extract it there (`tar --zstd -xf musicbrainz-canonical-dump-….tar.zst`):
 the scanner finds `canonical_musicbrainz_data.csv` in the folder or below
@@ -94,8 +94,8 @@ one artist only; an album takes the release that most of its recordings
 name, and a compilation is matched by the artists of its tracks. A name
 that was not found is looked up again once the file is newer.
 
-Without the canonical data, the IDs come from web services, asked in turn
-until one finds the ID:
+What the canonical data does not have, or all of it without the canonical
+data, goes to web services, asked in turn until one finds the ID:
 
 | Service | Used | Matches |
 | --- | --- | --- |
@@ -115,6 +115,19 @@ Each answer is kept in the state file, with the source of a found ID: a
 found ID is not looked up again, and a name that was not found is looked up
 again after 30 days. A name is only kept as not found when every source
 answered: one left out is asked again at the next scan.
+
+While the lookup runs, `progress.txt` holds `lookup:<percent>` of its
+current step, and `lookup-progress.json` what it does, for a server to show
+(written at most once a second, and removed when the lookup ends):
+
+| Field | Holds |
+| --- | --- |
+| `step` | `indexing`: writing the index of the canonical data; `reading`: reading the canonical data whole, without an index; `searching`: asking the sources about each artist and album |
+| `source` | The source asked now: `canonical data`, `ListenBrainz`, `MusicBrainz` or `Last.fm` |
+| `done`, `total` | Artists and albums looked up, and to look up |
+| `found` | IDs found so far |
+| `current` | The artist, or `artist – album`, looked up now |
+| `unavailable` | Web services left out until the next scan |
 
 ## Output format
 
