@@ -46,6 +46,7 @@ node-mp3stream that reads that file needs its next major version.
 | `--no-lookup` | Look up no MusicBrainz IDs, so make no network requests |
 | `--lookup-only` | Do not scan: only look up missing MusicBrainz IDs for the last scan |
 | `--canonical <folder>` | Look up IDs in the MetaBrainz canonical data in this folder, without network. Default: `secure/musicbrainz-canonical` in the destination |
+| `--skip <service>` | Do not ask this web service to look up IDs: `listenbrainz`, `musicbrainz` or `lastfm`; give it once per service. With all three, only the canonical data is asked. |
 | `--stdout True` | Print progress |
 | `--debug` | Log every step to stdout, with times: why each folder is parsed, each file and how long it took, each lookup request and answer, and how long writing took. These lines never go to `scanner.log`, which keeps only errors and warnings. |
 
@@ -102,6 +103,9 @@ data, goes to web services, asked in turn until one finds the ID:
 | [ListenBrainz](https://listenbrainz.org/) MBID mapper | with `LISTENBRAINZ_TOKEN`, a user token from [your settings](https://listenbrainz.org/settings/) | A track of the artist or album, with its album: the artist credit and album title it answers must be the ones asked for. It keeps answering while MusicBrainz sheds search load. |
 | MusicBrainz search | always | The artist name, or the album title with its artist credit |
 | [Last.fm](https://www.last.fm/api) | with `LASTFM_API_KEY` | The artist name, or the album title with its artist. Its IDs are at times out of date, so it comes last. |
+
+`--skip` leaves a service out, for instance while it is slow. A name it
+was not asked about is asked again once it is no longer skipped.
 
 Each sends one request a second (Last.fm two). When one is busy (HTTP 429
 or 5xx; MusicBrainz also answers 503 to everyone while it sheds search

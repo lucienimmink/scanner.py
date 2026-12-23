@@ -674,20 +674,30 @@ class Sources:
         return None, None, complete
 
 
-def configured(version, canonical=None, environ=None, **options):
+# the web services by the name --skip gives them, in the order they are asked
+WEB_SERVICES = ("listenbrainz", "musicbrainz", "lastfm")
+
+
+def configured(version, canonical=None, environ=None, skip=(), **options):
     """The sources, in the order they are asked: the canonical data dump
     when the folder canonical holds one, then the web services the
     environment allows: ListenBrainz with LISTENBRAINZ_TOKEN, MusicBrainz,
-    then Last.fm with LASTFM_API_KEY. options go to the web services."""
+    then Last.fm with LASTFM_API_KEY. A web service named in skip (see
+    WEB_SERVICES) is not asked. options go to the web services."""
+    skip = set(skip)
+    unknown = skip - set(WEB_SERVICES)
+    if unknown:
+        raise ValueError("unknown web service: {}".format(", ".join(sorted(unknown))))
     path = find_canonical(canonical)
     sources = [Canonical(path)] if path else []
     environ = os.environ if environ is None else environ
     token = (environ.get("LISTENBRAINZ_TOKEN") or "").strip()
-    if token:
+    if token and "listenbrainz" not in skip:
         sources.append(ListenBrainz(version, token, **options))
-    sources.append(MusicBrainz(version, **options))
+    if "musicbrainz" not in skip:
+        sources.append(MusicBrainz(version, **options))
     api_key = (environ.get("LASTFM_API_KEY") or "").strip()
-    if api_key:
+    if api_key and "lastfm" not in skip:
         sources.append(LastFm(version, api_key, **options))
     return Sources(sources)
 

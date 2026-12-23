@@ -463,6 +463,9 @@ def run_lookup(destpath, state, document, sources, progress, logger):
     when it found any. A failure stops the lookup, never the scan."""
     if not isinstance(sources, lookup.Sources):
         sources = lookup.Sources([sources])
+    if not sources.sources:
+        print("No MusicBrainz IDs looked up: every web service is skipped and there is no canonical data")
+        return document
     now = int(time.time() * 1000)
     todo = len(lookup.candidates(document, state["lookups"], now, sources.refreshed, sources.names))
     if not todo:
@@ -488,18 +491,19 @@ def run_lookup(destpath, state, document, sources, progress, logger):
 
 
 def scan(rootpath, destpath, show_info=False, logger=None, only=None, full=False,
-         fast=False, lookups=True, lookup_only=False, sources=None, canonical=None):
+         fast=False, lookups=True, lookup_only=False, sources=None, canonical=None, skip=()):
     """Scans rootpath; with `only`, just those folders in it, keeping the
     rest of the last scan. IDs are looked up in the canonical data in the
     folder canonical (by default secure/musicbrainz-canonical in destpath),
-    else with the web services. Returns the collection as written."""
+    else with the web services, but for those named in skip. Returns the
+    collection as written."""
     logger = logger or logging.getLogger(__name__)
     os.makedirs(destpath, exist_ok=True)
     rootpath = os.path.abspath(rootpath)
     report = lambda path, error: report_error(path, error, logger)
     if sources is None:
         canonical = canonical or os.path.join(destpath, *DEFAULT_CANONICAL)
-        sources = lookup.configured(version(), canonical)
+        sources = lookup.configured(version(), canonical, skip=skip)
 
     log.debug(
         "Scanning '%s' into '%s' (only=%s, full=%s, fast=%s, lookups=%s, lookup_only=%s)",
@@ -696,6 +700,17 @@ def main(argv=None):
         ),
     )
     parser.add_argument(
+        "--skip",
+        action="append",
+        choices=lookup.WEB_SERVICES,
+        default=[],
+        metavar="service",
+        help=(
+            "do not ask this web service to look up IDs: {}; give it once per "
+            "service".format(", ".join(lookup.WEB_SERVICES))
+        ),
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="log every step to stdout: folders, files, lookups and timings",
@@ -721,6 +736,7 @@ def main(argv=None):
             lookups=not args.no_lookup,
             lookup_only=args.lookup_only,
             canonical=args.canonical,
+            skip=args.skip,
         )
     except state_store.LockError as error:
         print("Error: {}".format(error), file=sys.stderr)

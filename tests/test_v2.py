@@ -825,6 +825,13 @@ class OtherSources(unittest.TestCase):
         self.assertEqual(lookup.configured("3", environ={"LISTENBRAINZ_TOKEN": "t", "LASTFM_API_KEY": "k"}).names,
                          ["ListenBrainz", "MusicBrainz", "Last.fm"])
 
+    def test_a_skipped_web_service_is_not_asked(self):
+        environ = {"LISTENBRAINZ_TOKEN": "t", "LASTFM_API_KEY": "k"}
+        self.assertEqual(lookup.configured("3", environ=environ, skip=["musicbrainz"]).names, ["ListenBrainz", "Last.fm"])
+        self.assertEqual(lookup.configured("3", environ=environ, skip=lookup.WEB_SERVICES).names, [])
+        with self.assertRaises(ValueError):
+            lookup.configured("3", environ={}, skip=["discogs"])
+
 
 HEADER = "id,artist_credit_id,artist_mbids,artist_credit_name,release_mbid,release_name,recording_mbid,recording_name,combined_lookup,score\n"
 ROWS = (
@@ -982,6 +989,45 @@ class CanonicalData(unittest.TestCase):
             document = read_collection(Path(root) / "out")
             self.assertEqual(next(iter(document["albums"].values()))["mbid"], "damnation-id")
             self.assertEqual(next(iter(document["artists"].values()))["mbid"], "opeth-id")
+
+
+    def test_with_every_web_service_skipped_only_the_dump_is_asked(self):
+        with tempfile.TemporaryDirectory() as root:
+            music = Path(root) / "music" / "Damnation"
+            music.mkdir(parents=True)
+            write_flac(music / "01.flac", 10, {"title": "Windowpane", "artist": "Opeth", "album": "Damnation", "tracknumber": "1"})
+            write_flac(music / "02.flac", 10, {"title": "Unknown", "artist": "Nobody", "album": "Nowhere", "tracknumber": "1"})
+            folder = Path(root) / "out" / "secure" / "musicbrainz-canonical"
+            folder.mkdir(parents=True)
+            (folder / lookup.CANONICAL_FILE).write_text(HEADER + ROWS, encoding="utf-8")
+            args = [str(Path(root) / "music"), "--destpath", str(Path(root) / "out")]
+            with patch.object(lookup.Source, "_get", side_effect=AssertionError("no request goes out")):
+                quiet(scanner_cli.main, args + ["--skip", "listenbrainz", "--skip", "musicbrainz", "--skip", "lastfm"])
+            document = read_collection(Path(root) / "out")
+            self.assertEqual({a["name"]: a.get("mbid") for a in document["artists"].values()},
+                             {"Opeth": "opeth-id", "Nobody": None})
+            # a web service asked again asks what the dump did not have
+            asked = []
+            with patch.dict(os.environ, {"LISTENBRAINZ_TOKEN": "", "LASTFM_API_KEY": ""}), \
+                    patch.object(lookup.MusicBrainz, "artist", side_effect=lambda name, recordings: asked.append(name)), \
+                    patch.object(lookup.MusicBrainz, "release", return_value=None):
+                quiet(scanner_cli.main, args + ["--lookup-only"])
+            self.assertEqual(asked, ["Nobody"])
+
+    def test_without_any_source_nothing_is_looked_up(self):
+        with tempfile.TemporaryDirectory() as root:
+            music = Path(root) / "music" / "Damnation"
+            music.mkdir(parents=True)
+            write_flac(music / "01.flac", 10, {"title": "Windowpane", "artist": "Opeth", "album": "Damnation", "tracknumber": "1"})
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(lookup.Source, "_get", side_effect=AssertionError("no request goes out")), \
+                    patch.dict(os.environ, {"LISTENBRAINZ_TOKEN": "", "LASTFM_API_KEY": ""}), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = scanner_cli.main([str(Path(root) / "music"), "--destpath", str(Path(root) / "out"),
+                                         "--skip", "musicbrainz"])
+            self.assertFalse(code)
+            self.assertIn("every web service is skipped", stdout.getvalue())
+            self.assertEqual(stderr.getvalue(), "")
 
 
 class LookupStatus(unittest.TestCase):
