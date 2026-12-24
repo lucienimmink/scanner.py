@@ -186,7 +186,7 @@ can be on albums of others. Fields without a value are left out.
 
 | Field | Holds |
 | --- | --- |
-| `name` | The name as tagged |
+| `name` | The name as tagged, without spaces around it |
 | `mbid` | MusicBrainz artist ID, from the tags or a lookup |
 
 The key is a hash of the name, so it does not change when an ID is found.
@@ -207,7 +207,8 @@ Two artists of one name with different IDs in the tags get different keys.
 | `modified` | When the scanner first saw its newest folder, in ms. The first scan with version 3 uses the folder's time. |
 | `tracks` | Its tracks, by disc and number |
 
-An album is grouped by album artist and title. Without an album artist tag,
+An album is grouped by album artist and title. Spaces around a name or an album
+title don't count: " Opeth" and "Opeth" are one artist. Without an album artist tag,
 the tracks of one folder and title are one album: with one track artist,
 that artist is the album artist; with several, or with the compilation flag
 (TCMP, `cpil` or COMPILATION), the album is by Various Artists. A disc folder

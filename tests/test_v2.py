@@ -55,6 +55,28 @@ class Library(unittest.TestCase):
         self.assertNotIn("credit", album["tracks"][0])
         self.assertNotIn("artists", album["tracks"][0])
 
+    def test_spaces_around_a_name_make_no_other_artist_or_album(self):
+        tracks = [
+            self.track("C/01.flac", title="A", album="Live", artist=" Celldweller", artists=[" Celldweller"]),
+            self.track("C/02.flac", title="B", album="Live ", artist="Celldweller", artists=["Celldweller"]),
+            self.track("G/01.flac", title="C", album="Opus", artist="Ghost", albumartist="Ghost "),
+            self.track("G/02.flac", title="D", album="Opus", artist="Ghost", albumartist="Ghost"),
+        ]
+        document = self.build(tracks)
+        self.assertEqual(sorted(a["name"] for a in document["artists"].values()), ["Celldweller", "Ghost"])
+        self.assertEqual(sorted((a["title"], a["credit"], len(a["tracks"])) for a in document["albums"].values()),
+                         [("Live", "Celldweller", 2), ("Opus", "Ghost", 2)])
+        # the tracks keep their IDs, and what was read stays as it was
+        ids = {t["id"] for a in document["albums"].values() for t in a["tracks"]}
+        self.assertEqual(ids, {t["id"] for t in tracks})
+        self.assertEqual(tracks[0]["artist"], " Celldweller")
+
+    def test_a_name_of_only_spaces_is_no_name(self):
+        document = self.build([self.track("S/01.flac", title="A", album=" ", artist="Opeth", albumartist="  ")])
+        (album,) = document["albums"].values()
+        self.assertNotIn("title", album)
+        self.assertEqual([a["name"] for a in document["artists"].values()], ["Opeth"])
+
     def test_a_credit_without_artist_tags_is_one_artist(self):
         document = self.build([self.track("S/01.flac", title="X", album="Y", artist="Simon & Garfunkel")])
         self.assertEqual([a["name"] for a in document["artists"].values()], ["Simon & Garfunkel"])

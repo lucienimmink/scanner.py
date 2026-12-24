@@ -90,12 +90,27 @@ class _Artists:
         return [self.add(name, mbid) for name, mbid in zip(names, mbids)]
 
 
+def _tidy(track):
+    """The track with the names it is grouped by without spaces around them:
+    " Opeth" and "Opeth" are one artist. Done here and not as a file is read,
+    so it also holds for folders that did not change, and track IDs, which
+    are made of the tags as they are, stay the same."""
+    def strip(value):
+        if isinstance(value, list):
+            return [strip(name) for name in value]
+        return value.strip() or None if isinstance(value, str) else value
+
+    fields = ("artist", "albumartist", "album", "artists", "albumartists")
+    names = {key: strip(track[key]) for key in fields if key in track}
+    return {**track, **names}
+
+
 def _group(folders):
     """The tracks of each album: (key, album artist credit or None, folder
     for grouping or None, title) -> tracks with their folder."""
     by_folder_title = {}
     for folder, entry in folders.items():
-        for track in entry["tracks"]:
+        for track in map(_tidy, entry["tracks"]):
             group = album_folder(posixpath.dirname(relative(track.get("path"))))
             by_folder_title.setdefault((group, track.get("album")), []).append((folder, track))
     albums = {}
