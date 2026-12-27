@@ -40,6 +40,11 @@ def album_key(albumartist, title, folder=None):
     return short_hash("album|" + albumartist.casefold() + "|" + (title or "").casefold())
 
 
+def edition_key(albumartist, title, mbid):
+    """The key of another edition of an album that has album_key()."""
+    return short_hash("album-edition|" + (albumartist or "").casefold() + "|" + (title or "").casefold() + "|" + mbid)
+
+
 def relative(path):
     """A track's path as format 2 writes it: `/`, no leading slash."""
     return (path or "").replace("\\", "/").lstrip("/")
@@ -145,7 +150,64 @@ def _group(folders):
             key = album_key(None, title, folder=group)
             credit = VARIOUS_ARTISTS if various else (without[0][1].get("artist") or None)
             albums.setdefault(key, {"credit": credit, "title": title, "tracks": [], "various": various})["tracks"].extend(without)
-    return albums
+    return _split_editions(albums)
+
+
+def _editions(tracks):
+    """The tracks of each edition of an album, the original first. Editions
+    are in folders of their own and have other MusicBrainz release IDs in
+    their tags: either one alone also tells discs of one album, or a tagging
+    mistake. Folders that share an ID are one edition, and folders without
+    any belong to the original: the oldest, or else the lowest ID."""
+    by_folder = {}
+    for folder, track in tracks:
+        group = album_folder(posixpath.dirname(relative(track.get("path"))))
+        by_folder.setdefault(group, []).append((folder, track))
+    editions = []
+    without_id = []
+    for found in by_folder.values():
+        ids = {t["albummbid"] for _, t in found if t.get("albummbid")}
+        if not ids:
+            without_id.extend(found)
+            continue
+        others = []
+        for edition in editions:
+            if edition["ids"] & ids:
+                ids = ids | edition["ids"]
+                found = edition["tracks"] + found
+            else:
+                others.append(edition)
+        editions = others + [{"ids": ids, "tracks": found}]
+    if len(editions) < 2:
+        return [(None, tracks)]
+
+    def age(edition):
+        years = [year for _, t in edition["tracks"] if (year := _year(t.get("year")))]
+        return min(years, default="9999"), min(edition["ids"])
+
+    original, *others = sorted(editions, key=age)
+    return [(None, original["tracks"] + without_id)] + [(min(e["ids"]), e["tracks"]) for e in others]
+
+
+def _split_editions(albums):
+    """The albums, with each other edition under a key of its own. The original
+    keeps its key and track IDs, so playlists and links to it stay right; the
+    tracks of another edition would share those, so they get their own."""
+    split = {}
+    for key, album in albums.items():
+        for mbid, tracks in _editions(album["tracks"]):
+            if mbid is None:
+                split[key] = {**album, "tracks": tracks}
+                continue
+            split[edition_key(album["credit"], album["title"], mbid)] = {
+                **album,
+                "original": key,
+                "tracks": [
+                    (folder, {**track, "id": short_hash("edition|" + mbid + "|" + str(track.get("id")))})
+                    for folder, track in tracks
+                ],
+            }
+    return split
 
 
 def _sort_key(track):
@@ -169,7 +231,10 @@ def build(folders, lookups=None, generated=0):
     albums = {}
     seen_ids = set()
     duplicates = 0
-    for key, group in sorted(_group(folders).items(), key=lambda item: item[0]):
+    # by key, but another edition after its original: JSMusicDB gives the first
+    # of two albums with one name the plain URL
+    by_key = sorted(_group(folders).items(), key=lambda item: (item[1].get("original", item[0]), "original" in item[1], item[0]))
+    for key, group in by_key:
         tracks = sorted((t for _, t in group["tracks"]), key=_sort_key)
         first = tracks[0]
         credit = group["credit"]

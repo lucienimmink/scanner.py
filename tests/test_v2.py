@@ -117,6 +117,59 @@ class Library(unittest.TestCase):
         ])
         self.assertEqual(len(document["albums"]), 1)
 
+    def edition(self, folder, mbid, year, titles=("A", "B"), **fields):
+        """The tracks of an edition, with the IDs their tags give them."""
+        return [self.track("{}/{:02}.flac".format(folder, number), id=short_hash(title), number=number, title=title,
+                           album="Equation", artist="Ayreon", year=year, albummbid=mbid, **fields)
+                for number, title in enumerate(titles, 1)]
+
+    def test_editions_in_their_own_folders_are_albums_of_their_own(self):
+        original = self.edition("Equation", "id-z", "2004")
+        remix = self.edition("Equation 2025", "id-a", "2025-04-18", ("A", "B", "Bonus"), albumartist="Ayreon")
+        document = self.build(remix + original)
+        albums = sorted(document["albums"].items(), key=lambda item: item[1]["year"])
+        self.assertEqual([(a["title"], a["year"], a["mbid"], a["folder"], len(a["tracks"])) for _, a in albums],
+                         [("Equation", "2004", "id-z", "Equation", 2),
+                          ("Equation", "2025-04-18", "id-a", "Equation 2025", 3)])
+        # the original keeps its key and track IDs, the other shares none
+        self.assertEqual(albums[0][0], library.album_key("Ayreon", "Equation"))
+        self.assertEqual([t["id"] for t in albums[0][1]["tracks"]], [t["id"] for t in original])
+        self.assertEqual(len({t["id"] for _, a in albums for t in a["tracks"]}), 5)
+        # and it comes first in the file, whatever the hashes are
+        self.assertEqual([a["year"] for a in document["albums"].values()], ["2004", "2025-04-18"])
+        # the same whatever order the folders come in
+        self.assertEqual(self.build(original + remix)["albums"], document["albums"])
+
+    def test_a_newer_edition_leaves_the_others_as_they_were(self):
+        editions = self.edition("E1", "id-a", "2004") + self.edition("E2", "id-b", "2025")
+        with_third = self.build(editions + self.edition("E3", "id-c", "2030"))["albums"]
+        for key, album in self.build(editions)["albums"].items():
+            self.assertEqual(with_third[key], album)
+
+    def test_the_original_comes_first_for_any_name_of_the_ids(self):
+        for number in range(20):
+            document = self.build(self.edition("E2", "id-{}".format(number), "2025") + self.edition("E1", "id-x", "2004"))
+            self.assertEqual([a["year"] for a in document["albums"].values()], ["2004", "2025"])
+
+    def test_folders_of_one_release_are_one_album(self):
+        for first, second in (("id-a", "id-a"), (None, None), ("id-a", None)):
+            document = self.build(self.edition("Wall - Disc 1", first, "1979", disc=1)
+                                  + self.edition("Wall - Disc 2", second, "1979", ("C", "D"), disc=2))
+            (album,) = document["albums"].values()
+            self.assertEqual(len(album["tracks"]), 4)
+
+    def test_two_release_ids_in_one_folder_are_one_album(self):
+        for folders in (("19", "19"), ("19/CD1", "19/CD2")):
+            document = self.build(self.edition(folders[0], "id-a", "2008")
+                                  + self.edition(folders[1], "id-b", "2008", ("C", "D")))
+            self.assertEqual(len(document["albums"]), 1)
+
+    def test_folders_joined_by_an_id_or_without_one(self):
+        document = self.build(
+            self.edition("A", "id-a", "2004") + self.edition("B", "id-b", "2025", ("C",))
+            + self.edition("C", "id-a", "2004", ("D",)) + self.edition("D", None, "2030", ("E",)))
+        self.assertEqual(sorted(len(a["tracks"]) for a in document["albums"].values()), [1, 4])
+
     def test_tracks_without_album_make_an_album_per_folder(self):
         document = self.build([
             self.track("a/01.flac", title="A", artist="Opeth"),
