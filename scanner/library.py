@@ -40,9 +40,21 @@ def album_key(albumartist, title, folder=None):
     return short_hash("album|" + albumartist.casefold() + "|" + (title or "").casefold())
 
 
-def edition_key(albumartist, title, mbid):
-    """The key of another edition of an album that has album_key()."""
-    return short_hash("album-edition|" + (albumartist or "").casefold() + "|" + (title or "").casefold() + "|" + mbid)
+def edition_key(albumartist, title, edition):
+    """The key of another edition of an album that has album_key(); edition is
+    its MusicBrainz ID, or year_edition() without one."""
+    return short_hash("album-edition|" + (albumartist or "").casefold() + "|" + (title or "").casefold() + "|" + edition)
+
+
+def year_edition(year):
+    return "year:" + str(year)[:4]
+
+
+def is_year_edition(key, album):
+    """Whether an album of the collection is told from another of its name by
+    its year alone, so that a search by name finds the ID of either one."""
+    return bool(album.get("year")) and key == edition_key(
+        album.get("credit"), album.get("title"), year_edition(album["year"]))
 
 
 def relative(path):
@@ -153,60 +165,86 @@ def _group(folders):
     return _split_editions(albums)
 
 
+class _Edition:
+    """The tracks of one edition of an album, from one or more folders."""
+
+    def __init__(self, tracks):
+        self.tracks = tracks
+        self.ids = {t["albummbid"] for _, t in tracks if t.get("albummbid")}
+        self.years = {year[:4] for _, t in tracks if (year := _year(t.get("year")))}
+        self.places = {(t.get("disc") or 1, t.get("number")) for _, t in tracks if t.get("number") is not None}
+
+    def add(self, other):
+        self.tracks = self.tracks + other.tracks
+        self.ids |= other.ids
+        self.years |= other.years
+        self.places |= other.places
+
+    @property
+    def age(self):
+        return min(self.years, default="9999"), min(self.ids, default="")
+
+    @property
+    def name(self):
+        return min(self.ids) if self.ids else year_edition(min(self.years))
+
+    def is_other_year(self, other):
+        """Whether both are of one year, not the same one, and have a track
+        in the same place: the discs of one album have not."""
+        return (len(self.years) == len(other.years) == 1 and self.years != other.years
+                and bool(self.places & other.places))
+
+
 def _editions(tracks):
-    """The tracks of each edition of an album, the original first. Editions
-    are in folders of their own and have other MusicBrainz release IDs in
-    their tags: either one alone also tells discs of one album, or a tagging
-    mistake. Folders that share an ID are one edition, and folders without
-    any belong to the original: the oldest, or else the lowest ID."""
+    """The editions of an album, the oldest first: the original. They are in
+    folders of their own and have other MusicBrainz release IDs in their tags.
+    Either one alone also tells discs of one album, or a tagging mistake. A
+    folder without an ID is an edition when its year says so, and else belongs
+    to the edition of its year, or to the original."""
     by_folder = {}
     for folder, track in tracks:
         group = album_folder(posixpath.dirname(relative(track.get("path"))))
         by_folder.setdefault(group, []).append((folder, track))
+    found = [_Edition(by_folder[group]) for group in sorted(by_folder)]
     editions = []
-    without_id = []
-    for found in by_folder.values():
-        ids = {t["albummbid"] for _, t in found if t.get("albummbid")}
-        if not ids:
-            without_id.extend(found)
-            continue
-        others = []
-        for edition in editions:
-            if edition["ids"] & ids:
-                ids = ids | edition["ids"]
-                found = edition["tracks"] + found
-            else:
-                others.append(edition)
-        editions = others + [{"ids": ids, "tracks": found}]
-    if len(editions) < 2:
-        return [(None, tracks)]
-
-    def age(edition):
-        years = [year for _, t in edition["tracks"] if (year := _year(t.get("year")))]
-        return min(years, default="9999"), min(edition["ids"])
-
-    original, *others = sorted(editions, key=age)
-    return [(None, original["tracks"] + without_id)] + [(min(e["ids"]), e["tracks"]) for e in others]
+    for edition in (e for e in found if e.ids):
+        for same in [e for e in editions if e.ids & edition.ids]:
+            editions.remove(same)
+            edition.add(same)
+        editions.append(edition)
+    for edition in sorted((e for e in found if not e.ids), key=lambda e: e.age):
+        editions.sort(key=lambda e: e.age)
+        fitting = [e for e in editions if not edition.is_other_year(e)]
+        if fitting:
+            next((e for e in fitting if e.years == edition.years), fitting[0]).add(edition)
+        else:
+            editions.append(edition)
+    return sorted(editions, key=lambda e: e.age)
 
 
 def _split_editions(albums):
     """The albums, with each other edition under a key of its own. The original
-    keeps its key and track IDs, so playlists and links to it stay right; the
-    tracks of another edition would share those, so they get their own."""
+    keeps its key and track IDs, so playlists and links to it stay right. So does
+    a track of another edition, unless an older one has a track with its ID."""
     split = {}
     for key, album in albums.items():
-        for mbid, tracks in _editions(album["tracks"]):
-            if mbid is None:
-                split[key] = {**album, "tracks": tracks}
-                continue
-            split[edition_key(album["credit"], album["title"], mbid)] = {
+        original, *others = _editions(album["tracks"])
+        if not others:
+            split[key] = album
+            continue
+        split[key] = {**album, "tracks": original.tracks}
+        taken = {track.get("id") for _, track in original.tracks}
+        for edition in others:
+            split[edition_key(album["credit"], album["title"], edition.name)] = {
                 **album,
                 "original": key,
                 "tracks": [
-                    (folder, {**track, "id": short_hash("edition|" + mbid + "|" + str(track.get("id")))})
-                    for folder, track in tracks
+                    (folder, {**track, "id": short_hash("edition|" + edition.name + "|" + str(track.get("id")))}
+                     if track.get("id") in taken else track)
+                    for folder, track in edition.tracks
                 ],
             }
+            taken.update(track.get("id") for _, track in edition.tracks)
     return split
 
 

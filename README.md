@@ -214,11 +214,14 @@ that artist is the album artist; with several, or with the compilation flag
 (TCMP, `cpil` or COMPILATION), the album is by Various Artists. A disc folder
 such as `CD1` or `Disc 2` counts as the folder it is in.
 
-Two editions of an album, such as the original and a remix, are an album each
+Two albums of one name, such as an original and its remix, are an album each
 when they are in different folders and have different MusicBrainz Album Ids in
-their tags. The original, with the earliest year, keeps the key and track IDs
-that it had alone; a folder without an ID belongs to it. Without IDs, give one
-edition another album title.
+their tags. Without an ID in one of them or in both, their years tell them
+apart, when each folder has one year and they have a track with the same disc
+and track number: the discs of one album have not. The oldest one keeps the key
+and track IDs that it had alone; a folder that neither tells apart belongs to
+the one of its year, or else to the oldest. An album that only its year tells
+apart is not looked up, as its name also finds the other one.
 
 ### Track
 
@@ -239,8 +242,8 @@ The ID is 16 hex characters of the SHA-1 of the album artist (else the
 artist), album, disc, number, title and type, the text that format 1 encoded
 in base64. A format 1 ID therefore converts to its format 2 ID as
 `sha1(base64decode(id))[0:16]`. A track without artist or album gets an ID
-from its path instead. The tracks of another edition of an album get the SHA-1 of
-that ID with the MusicBrainz Album Id, so they differ from the original's.
+from its path instead. A track of another edition of an album whose ID an
+older edition has too gets the SHA-1 of that ID with the MusicBrainz Album Id or the year, so the two differ.
 
 ### Artists of a credit
 

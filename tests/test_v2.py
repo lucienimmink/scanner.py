@@ -131,7 +131,9 @@ class Library(unittest.TestCase):
         self.assertEqual([(a["title"], a["year"], a["mbid"], a["folder"], len(a["tracks"])) for _, a in albums],
                          [("Equation", "2004", "id-z", "Equation", 2),
                           ("Equation", "2025-04-18", "id-a", "Equation 2025", 3)])
-        # the original keeps its key and track IDs, the other shares none
+        # the original keeps its key and track IDs, the other shares none, and
+        # keeps that of a track only it has
+        self.assertEqual(albums[1][1]["tracks"][2]["id"], short_hash("Bonus"))
         self.assertEqual(albums[0][0], library.album_key("Ayreon", "Equation"))
         self.assertEqual([t["id"] for t in albums[0][1]["tracks"]], [t["id"] for t in original])
         self.assertEqual(len({t["id"] for _, a in albums for t in a["tracks"]}), 5)
@@ -167,8 +169,50 @@ class Library(unittest.TestCase):
     def test_folders_joined_by_an_id_or_without_one(self):
         document = self.build(
             self.edition("A", "id-a", "2004") + self.edition("B", "id-b", "2025", ("C",))
-            + self.edition("C", "id-a", "2004", ("D",)) + self.edition("D", None, "2030", ("E",)))
-        self.assertEqual(sorted(len(a["tracks"]) for a in document["albums"].values()), [1, 4])
+            + self.edition("C", "id-a", "2004", ("D",)) + self.edition("D", None, None, ("E",)))
+        self.assertEqual([(a["year"], len(a["tracks"])) for a in document["albums"].values()], [("2004", 4), ("2025", 1)])
+
+    def test_two_albums_of_one_name_without_ids_are_told_apart_by_their_year(self):
+        # one of them without disc numbers, as in Stone Temple Pilots (2018)
+        older = self.edition("STP 2010", None, "2010", disc=1)
+        newer = self.edition("STP 2018", None, "2018-03-16", ("C", "D"))
+        document = self.build(newer + older)
+        self.assertEqual([(a["year"], a["folder"]) for a in document["albums"].values()],
+                         [("2010", "STP 2010"), ("2018-03-16", "STP 2018")])
+        first, second = document["albums"].items()
+        self.assertEqual(first[0], library.album_key("Ayreon", "Equation"))
+        self.assertEqual([t["id"] for t in first[1]["tracks"]], [t["id"] for t in older])
+        self.assertEqual([t["id"] for t in second[1]["tracks"]], [t["id"] for t in newer])
+        self.assertEqual([library.is_year_edition(*album) for album in (first, second)], [False, True])
+        # also when only one has an ID
+        for ids in (("id-a", None), (None, "id-a")):
+            document = self.build(self.edition("E1", ids[0], "2010") + self.edition("E2", ids[1], "2018"))
+            self.assertEqual(len(document["albums"]), 2)
+
+    def test_a_year_alone_does_not_split_an_album(self):
+        first = self.edition("Wall - Disc 1", None, "1979", disc=1)
+        for second in (
+            # its second disc, with the year of a reissue
+            self.edition("Wall - Disc 2", None, "1980", ("C", "D"), disc=2),
+            # the same year twice, or no year
+            self.edition("Wall (Japan)", None, "1979", disc=1),
+            self.edition("Wall (Japan)", None, None, disc=1),
+        ):
+            self.assertEqual(len(self.build(first + second)["albums"]), 1)
+        # one folder
+        self.assertEqual(len(self.build(first + self.edition("Wall - Disc 1", None, "1980", ("C", "D")))["albums"]), 1)
+
+    def test_a_folder_without_id_joins_the_edition_of_its_year(self):
+        document = self.build(
+            self.edition("A", "id-a", "2004") + self.edition("B", "id-b", "2025")
+            + self.edition("B bonus", None, "2025", ("C",), disc=2))
+        self.assertEqual([(a["year"], len(a["tracks"])) for a in document["albums"].values()], [("2004", 2), ("2025", 3)])
+
+    def test_an_album_told_apart_by_its_year_is_not_looked_up_by_name(self):
+        document = self.build(self.edition("E1", None, "2010") + self.edition("E2", None, "2018"))
+        empty = {"artists": {}, "albums": {}}
+        self.assertEqual([entry["year"] for kind, _, entry in lookup.candidates(document, empty, 1) if kind == "albums"],
+                         ["2010"])
 
     def test_tracks_without_album_make_an_album_per_folder(self):
         document = self.build([

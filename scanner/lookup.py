@@ -41,6 +41,7 @@ except ImportError:  # a Python built without it reads the CSV whole
     sqlite3 = None
 
 from scanner._utils import duration_text, time_left
+from scanner.library import is_year_edition
 
 PROJECT = "https://github.com/lucienimmink/scanner.py"
 # a name that was not found is searched again after this many days
@@ -726,7 +727,7 @@ def candidates(document, lookups, now, refreshed=0, names=None):
         if not artist.get("mbid") and _due(lookups["artists"].get(key), now, refreshed, names):
             found.append(("artists", key, artist))
     for key, album in document["albums"].items():
-        if (not album.get("mbid") and album.get("title") and album.get("credit")
+        if (not album.get("mbid") and album.get("title") and album.get("credit") and not is_year_edition(key, album)
                 and _due(lookups["albums"].get(key), now, refreshed, names)):
             found.append(("albums", key, album))
     return found
