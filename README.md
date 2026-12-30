@@ -40,6 +40,7 @@ node-mp3stream that reads that file needs its next major version.
 - [Options](#options)
 - [Tests](#tests)
 - [Documentation](#documentation)
+- [Credits](#credits)
 
 ## Options
 
@@ -74,3 +75,15 @@ python -m unittest discover
 | [MusicBrainz IDs](docs/MUSICBRAINZ-IDS.md)     | Where missing IDs come from, and how the lookup goes           |
 | [Incremental scans](docs/INCREMENTAL-SCANS.md) | What is parsed again, and what happens when a scan stops       |
 | [Cue sheets](docs/CUE-SHEETS.md)               | How one file becomes several tracks                            |
+
+## Credits
+
+- [Mutagen](https://github.com/quodlibet/mutagen), by Michael Urman, Joe
+  Wreschnig, Christoph Reiter and others, reads the tags and audio
+  properties. Version 1.47.0 is included in `mutagen/`, under the GPL,
+  version 2 or later.
+- [MusicBrainz](https://musicbrainz.org/) and
+  [ListenBrainz](https://listenbrainz.org/), by the
+  [MetaBrainz Foundation](https://metabrainz.org/), and
+  [Last.fm](https://www.last.fm/) provide the MusicBrainz IDs that the tags
+  don't have.
