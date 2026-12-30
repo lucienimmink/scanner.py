@@ -80,7 +80,7 @@ python -m unittest discover
 
 - [Mutagen](https://github.com/quodlibet/mutagen), by Michael Urman, Joe
   Wreschnig, Christoph Reiter and others, reads the tags and audio
-  properties. Version 1.47.0 is included in `mutagen/`, under the GPL,
+  properties. Version 1.48.1 is included in `mutagen/`, under the GPL,
   version 2 or later.
 - [MusicBrainz](https://musicbrainz.org/) and
   [ListenBrainz](https://listenbrainz.org/), by the
