@@ -5,6 +5,9 @@ Vorbis files and writes the collection as one JSON file, which
 [JSMusicDB](https://github.com/lucienimmink/JSMusicDB) shows through
 node-mp3stream. The aim of this program is to be as fast as possible.
 
+It needs Python 3.10 or later, and no other packages: Mutagen, which reads the
+tags, is included.
+
 ```sh
 python scanner.py /music --destpath /data
 ```
