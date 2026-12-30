@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # the oldest version the README names, and the newest
+        python: ["3.10", "3.x"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # the tests write tags into a file of each type; test-files is not in the repository
+      - name: Make a second of tagged silence in each type
+        run: |
+          for type in mp3 flac m4a ogg; do
+            mkdir -p "test-files/$type"
+            ffmpeg -loglevel error -f lavfi -i anullsrc=r=44100:cl=stereo -t 1 \
+              -metadata artist=Nobody -metadata album_artist=Nobody -metadata album=Nothing -metadata title=Silence \
+              "test-files/$type/silence.$type"
+          done
+      - run: python -m unittest discover
